@@ -1,7 +1,7 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **v1.1 前半程（Slice 6A）：防改底座能力补齐（TLS 指纹 / Cookie 传递 / Media 统一流式网络）与插件摩擦松绑** — 已完成，待用户确认 Git 提交。
+- Active Stage: **v1.1 收官（Slice 6B）：极简定时发条 Scheduler + `ygg site new` 脚手架 + AI 百行上下文速查单 `docs/PLUGIN_API.md`** — 已完成，待用户确认 Git 提交并打 `v1.1.0` 标签。
 - Completed: Stage 1–5 (Core spec, storage, capabilities, runtime workers, heavy capabilities, commercial exporter) — all committed & tagged v1.0.0.
 - Slice 0 (Stage 2): **DONE — committed.**
 - Slice 1 (storage layer): **DONE — committed.**
@@ -70,6 +70,18 @@
   - `tests/architecture/test_import_boundaries.py` — 纯内存 stdlib 放行 + requests/curl_cffi/subprocess/playwright 拦截。
 - Verification (Conda env `Yggdrasil`): `ruff check src tests` → **All checks passed**; `pytest -q` → **178 passed in ~11.5s** (含 `tests/architecture/` AST 边界审计与 `tests/export/` 黑盒冒烟)。
 - Scope respected: 未编写 Scheduler、未新增 `ygg site new`、未写 `PLUGIN_API.md`；未破坏既有 AST 架构红线；`contracts/` 仅 additive 扩展；`storage/`、`workers/watch`、`workers/graph` 源码未改。
+
+## Slice 6B Completion Record (v1.1 收官 — Scheduler + 脚手架 + AI 速查单)
+- `contracts/plugin.py` — 新增 `ScheduleSpec`（`action` / `worker`(watch|graph|media) / `interval_seconds`(>=10) / `target_url` / `params` / `priority`(0..100) / `enabled`）与 `SiteManifest.schedules: list[ScheduleSpec] = []`（纯 additive，既有 manifest 向后兼容）。
+- `runtime/scheduler.py` — 极简无状态定时发条：扫描 `sites_dir` 合法 manifest 的 `schedules`（仅 `enabled=True`），时间桶 `bucket = int(now.timestamp()) // interval_seconds`，幂等键 `sched:{site_id}:{action}:{bucket}`，经 `TaskStore.enqueue(dedupe_succeeded=True)` 派单——同周期重启十次不重复、跨周期自动派新单；零新数据库表。提供 `tick(now=...)` 与 `run_loop(max_ticks=, poll_interval=, clock=, sleeper=)`（时钟 / sleeper 全注入，零真实 `time.sleep()`）。
+- `runtime/cli.py` — 新增 `ygg schedule run [--once | --max-ticks N] [--poll-interval 5]`（与 `ygg run --worker ...` 组合说明）与 `ygg site new <site_id> --mode <lite|full> --worker <graph|watch|media> [--force]`（严格校验 `site_id` 拒绝路径穿越，生成合规 `manifest.yaml` + 最小 `parser.py`(lite) / `connector.py`(full，不生成多余 parser 空壳) + 离线单测骨架 `tests/test_<site_id>.py`）。
+- `docs/PLUGIN_API.md` — AI 百行上下文压缩速查单（中文、≤150 行）：新建命令、目录结构(lite vs full)、`manifest.yaml` 全字段(含 `schedules` 与 `export`)、`ctx` 全部能力签名(`http` 含 `impersonate`/`cookies`/`stream_get`、`browser` 含 `export_cookies`、`auth`、`artifact_writer`)、`PluginResult`、AST 禁令与纯计算放行清单、`ygg-export` 拆包命令、极简 lite/full 核心示例。
+- Tests added:
+  - `tests/runtime/test_scheduler.py` — 注入时钟验证同桶重复 tick 自动去重、跨入下一周期自动派新单、`enabled=False` 跳过、CLI `ygg schedule run --once`。
+  - `tests/runtime/test_site_new.py` — `tmp_path` 验证 `ygg site new` 生成 lite/full 插件均可经 `plugin_loader` 加载、通过 AST 边界审计、拒绝非法 `site_id`（`../bad`）与非法 mode。
+- `pyproject.toml` 版本同步为 `1.1.0`；`README.md` / `docs/spec.md`（manifest `schedules` + 调度器 2.4 节）/ `HANDOFF.md` 同步收官。
+- Verification (Conda env `Yggdrasil`): `ruff check src tests` → All checks passed; `ygg --help` / `ygg site --help` / `ygg schedule --help` OK; `pytest -q` 全绿（含 `tests/architecture/` AST 审计）。
+- Scope respected: 未编写复杂后台守护进程 Supervisor 或 GUI；未破坏既有 AST 架构红线；`contracts/` 仅 additive；`storage/`、`workers/*` 源码未改。
 
 ## Slice 5 Completion Record
 - `src/yggdrasil/storage/sinks/csv_sink.py` — `CsvSink`（纯 stdlib `csv`）：将 `Record` 列表展平写入 CSV，强制 `encoding="utf-8-sig"`（Windows Excel 双击中文不乱码），自动收集字段表头并保留核心元信息列（`entity_key`、`extracted_at` 等）。

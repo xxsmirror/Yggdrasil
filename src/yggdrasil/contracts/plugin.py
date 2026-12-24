@@ -30,6 +30,25 @@ class ExportConfig(BaseModel):
     extra_assets: list[str] = Field(default_factory=list)
 
 
+class ScheduleSpec(BaseModel):
+    """One periodic dispatch rule declared in ``manifest.yaml``.
+
+    The scheduler is stateless: it derives an idempotency key from the current
+    time bucket so the same period never dispatches twice, even across
+    restarts. ``interval_seconds`` is the period granularity (>= 10s).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    action: str
+    worker: Literal["watch", "graph", "media"]
+    interval_seconds: int = Field(ge=10)
+    target_url: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    priority: int = Field(default=50, ge=0, le=100)
+    enabled: bool = True
+
+
 class SiteManifest(BaseModel):
     """Validates ``sites/<site_id>/manifest.yaml``."""
 
@@ -45,6 +64,7 @@ class SiteManifest(BaseModel):
     rate_limit: RateLimit
     default_sinks: list[str] = Field(default_factory=list)
     export: ExportConfig
+    schedules: list[ScheduleSpec] = Field(default_factory=list)
 
     @field_validator("capabilities")
     @classmethod

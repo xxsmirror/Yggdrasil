@@ -34,7 +34,9 @@ pip install -e ".[http,excel,dev]"
 
 ```powershell
 ygg site list                              # 列出所有合法站点插件
+ygg site new <site_id> --mode lite --worker graph   # 脚手架新建站点插件
 ygg enqueue <site_id> --worker graph --action fetch_page --url https://example.test/start
+ygg schedule run --once                    # 定时发条派单（无状态，可 cron / 循环）
 ygg run --worker graph --max-tasks 50      # 跑一个 worker（watch | graph | media）
 ygg status                                 # 查看任务统计、记录数、最近事件
 ```
@@ -43,15 +45,25 @@ ygg status                                 # 查看任务统计、记录数、�
 
 ### 3. 新建一个站点插件
 
-在 `sites/<site_id>/` 下创建：
+最快方式——用脚手架一键生成合规骨架：
+
+```powershell
+ygg site new <site_id> --mode <lite|full> --worker <graph|watch|media> [--force]
+```
+
+也可在 `sites/<site_id>/` 下手动创建：
 
 - `manifest.yaml`：声明 `site_id`、`mode`（lite/full）、`workers`、`capabilities`、
-  `rate_limit`、`export`（入口 worker/action/sink）等。
+  `rate_limit`、`export`（入口 worker/action/sink）、可选 `schedules`（定时发条）。
 - `parser.py`：lite 模式解析已采集的 artifact（`parse(artifact, raw_bytes) -> PluginResult`）。
 - `connector.py`（full 模式）：通过注入的 `ctx` 自行采集（`run(task, ctx) -> PluginResult`）。
 
 所有网络 / 浏览器 / 代理访问都必须走运行时注入的 `CapabilityContext`（`ctx`），
 严禁在站点里直接 import `httpx` / `sqlite3` / `subprocess` 等（AST 审计会拦截）。
+
+> 给 AI 窗口的“上下文压缩速查单”：`docs/PLUGIN_API.md` 覆盖新建命令、目录结构、
+> manifest 全字段、`ctx` 全部能力、`PluginResult`、AST 禁令与 lite/full 示例，
+> 一次写对无需读底层源码。
 
 ### 4. 商业拆包交付（`ygg-export`）
 

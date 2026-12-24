@@ -20,7 +20,9 @@ from pathlib import Path
 import typer
 
 from yggdrasil.contracts.task import Task
-from yggdrasil.runtime.plugin_loader import load_manifest
+from yggdrasil.runtime.plugin_loader import _validate_site_id, load_manifest
+from yggdrasil.runtime.scheduler import run_loop as scheduler_run_loop
+from yggdrasil.runtime.scheduler import tick as scheduler_tick
 from yggdrasil.runtime.workers.graph import GraphWorker
 from yggdrasil.runtime.workers.media import MediaWorker
 from yggdrasil.runtime.workers.watch import WatchWorker
@@ -32,8 +34,10 @@ app = typer.Typer(
     help="Yggdrasil — local-first modular web data acquisition infrastructure.",
     no_args_is_help=True,
 )
-site_app = typer.Typer(help="Inspect discovered site plugins.", no_args_is_help=True)
+site_app = typer.Typer(help="Inspect and scaffold site plugins.", no_args_is_help=True)
 app.add_typer(site_app, name="site")
+schedule_app = typer.Typer(help="Periodic task dispatch.", no_args_is_help=True)
+app.add_typer(schedule_app, name="schedule")
 
 # Module-level config populated by the root callback (single-process CLI).
 _state: dict[str, Path] = {"data_dir": Path(".ygg_data"), "sites_dir": Path("sites")}
@@ -97,6 +101,129 @@ def site_list() -> None:
         )
     if not found:
         typer.echo("no valid site plugins found")
+
+
+@site_app.command("new")
+def site_new(
+    site_id: str = typer.Argument(..., help="Target site plugin id (alnum, '_', '-')."),
+    mode: str = typer.Option("lite", "--mode", help="lite | full"),
+    worker: str = typer.Option("graph", "--worker", help="graph | watch | media"),
+    force: bool = typer.Option(False, "--force", help="Overwrite an existing site dir."),
+) -> None:
+    """Scaffold a compliant site plugin under ``sites/<site_id>/``."""
+    if mode not in ("lite", "full"):
+        typer.echo(f"invalid mode: {mode} (expected lite|full)")
+        raise typer.Exit(code=1)
+    if worker not in ("watch", "graph", "media"):
+        typer.echo(f"invalid worker: {worker} (expected graph|watch|media)")
+        raise typer.Exit(code=1)
+    try:
+        _validate_site_id(site_id)
+    except Exception as exc:  # noqa: BLE001 - surface validation error cleanly
+        typer.echo(str(exc))
+        raise typer.Exit(code=1)
+
+    base = _state["sites_dir"] / site_id
+    if base.exists() and not force:
+        typer.echo(f"site already exists: {base} (use --force to overwrite)")
+        raise typer.Exit(code=1)
+
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "manifest.yaml").write_text(
+        "\n".join(
+            [
+                f"site_id: {site_id}",
+                f"name: {site_id}",
+                'version: "1.0"',
+                f"mode: {mode}",
+                f"workers: [{worker}]",
+                "capabilities: []",
+                "external_bins: []",
+                "rate_limit:",
+                "  requests_per_minute: 30",
+                "  max_concurrency: 2",
+                "default_sinks: [json]",
+                "export:",
+                f"  entry_worker: {worker}",
+                "  entry_action: poll",
+                "  default_sink: json",
+                "  extra_assets: []",
+                "schedules: []",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    if mode == "lite":
+        (base / "parser.py").write_text(
+            "from yggdrasil.contracts.plugin import PluginResult\n"
+            "\n"
+            "\n"
+            "def parse(artifact, raw_bytes):\n"
+            "    \"\"\"Parse an already-fetched artifact into structured records.\"\"\"\n"
+            "    return PluginResult()\n",
+            encoding="utf-8",
+        )
+    else:
+        (base / "connector.py").write_text(
+            "from yggdrasil.contracts.plugin import PluginResult\n"
+            "\n"
+            "\n"
+            "def run(task, ctx):\n"
+            "    \"\"\"Full-mode entry point: collect data via the gated ctx.\"\"\"\n"
+            "    return PluginResult()\n",
+            encoding="utf-8",
+        )
+
+    (base / "tests").mkdir(parents=True, exist_ok=True)
+    (base / "tests" / f"test_{site_id}.py").write_text(
+        "\n".join(
+            [
+                f'"""Offline skeleton test for site plugin {site_id!r}."""',
+                "",
+                "from __future__ import annotations",
+                "",
+                "from pathlib import Path",
+                "",
+                "import pytest",
+                "",
+                "from yggdrasil.runtime.plugin_loader import load_plugin",
+                "",
+                "SITES_DIR = Path(__file__).resolve().parents[1]",
+                "",
+                "",
+                "@pytest.fixture",
+                "def site_id() -> str:",
+                f"    return {site_id!r}",
+                "",
+                "",
+                "def test_plugin_loads(site_id: str) -> None:",
+                "    plugin = load_plugin(SITES_DIR.parent, site_id)",
+                "    assert plugin[\"manifest\"].site_id == site_id",
+                "",
+                "",
+                "def test_lite_has_parser(site_id: str) -> None:",
+                "    plugin = load_plugin(SITES_DIR.parent, site_id)",
+                "    assert plugin[\"parser\"] is not None",
+                "",
+                "",
+                "def test_no_forbidden_imports(site_id: str) -> None:",
+                "    \"\"\"Generated plugin stays inside the AST import boundary.\"\"\"",
+                "    from tests.architecture._linter import scan_file",
+                "",
+                "    for name in (\"parser.py\", \"connector.py\"):",
+                "        path = SITES_DIR.parent / site_id / name",
+                "        if path.is_file():",
+                "            assert scan_file(path) == []",
+                "",
+                "",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    typer.echo(f"scaffolded {mode} site {site_id!r} at {base}")
 
 
 @app.command()
@@ -249,6 +376,34 @@ def status() -> None:
         task_store.close()
         record_store.close()
         event_store.close()
+
+
+@schedule_app.command("run")
+def schedule_run(
+    once: bool = typer.Option(False, "--once", help="Run a single tick then exit."),
+    max_ticks: int = typer.Option(1, "--max-ticks", min=1, help="Run N ticks then exit."),
+    poll_interval: float = typer.Option(5.0, "--poll-interval", min=0.0, help="Seconds between ticks."),
+) -> None:
+    """Scan site manifests and dispatch scheduled tasks into the ledger.
+
+    Combine with ``ygg run --worker <watch|graph|media>`` to actually execute the
+    dispatched tasks: run this scheduler in one process (or cron) and a worker
+    in another; they coordinate purely through the TaskStore ledger.
+    """
+    store = _task_store()
+    try:
+        if once:
+            enqueued = scheduler_tick(store, _state["sites_dir"])
+        else:
+            enqueued = scheduler_run_loop(
+                store,
+                _state["sites_dir"],
+                max_ticks=max_ticks,
+                poll_interval=poll_interval,
+            )
+        typer.echo(f"scheduler dispatched {len(enqueued)} task(s)")
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

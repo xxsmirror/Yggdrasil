@@ -63,6 +63,9 @@ Versioned, structured business data extracted from an Artifact.
 ### 1.5 Plugin Interfaces & Capability Gating (`plugin.py`, `capabilities.py`)
 - `SiteManifest`: Pydantic model validating `sites/<site_id>/manifest.yaml`.
   - Required fields: `site_id`, `name`, `version`, `mode` (`lite` | `full`), `workers` (non-empty list of worker types), `capabilities` (list of declared capability names), `external_bins` (list[str]), `rate_limit` (`requests_per_minute`, `max_concurrency`), `default_sinks`, `export` (`entry_worker`, `entry_action`, `default_sink`, `extra_assets`).
+  - Optional field: `schedules: list[ScheduleSpec] = []` (backward compatible — existing manifests without it load unchanged).
+- `ScheduleSpec`: one periodic dispatch rule.
+  - `action: str`, `worker: Literal["watch","graph","media"]`, `interval_seconds: int` (>= 10), `target_url: str | None = None`, `params: dict[str, Any] = {}`, `priority: int = 50` (0..100), `enabled: bool = True`.
 - `PluginResult`: Pure return envelope from plugins:
   - `artifacts: list[Artifact] = []`
   - `records: list[Record] = []`
@@ -138,6 +141,18 @@ The Yggdrasil execution model guarantees **at-least-once** semantics:
   `renew_lease`, `mark_succeeded`, `mark_failed`) use `BEGIN IMMEDIATE`
   transactions or atomic conditional UPDATEs to eliminate race conditions
   under concurrent multi-process access.
+
+## 2.4 Scheduler — 极简无状态定时发条 (`runtime/scheduler.py`)
+
+- No new DB table. Scans `sites_dir` for valid manifests, reads each `schedules` list
+  (only `enabled=True` rules), and dispatches via the existing `TaskStore.enqueue`.
+- Idempotent time bucket: `bucket = int(now.timestamp()) // schedule.interval_seconds`;
+  idempotency key `sched:{site_id}:{action}:{bucket}`. The same period never dispatches
+  twice (even across scheduler restarts); crossing into a new bucket enqueues a fresh round.
+- `tick(now=...) -> list[str]` dispatches one round; `run_loop(max_ticks=..., poll_interval=...,
+  clock=..., sleeper=...)` loops (all time/sleep injectable → zero real `time.sleep()` in tests).
+- CLI: `ygg schedule run [--once | --max-ticks N] [--poll-interval 5]`. Pair with
+  `ygg run --worker <watch|graph|media>`; scheduler and worker coordinate purely via the ledger.
 
 ## 3. Hand-Calculated Acceptance Baselines (Deterministic)
 
