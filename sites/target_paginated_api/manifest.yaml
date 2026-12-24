@@ -1,0 +1,21 @@
+site_id: target_paginated_api
+name: Paginated JSON Ranking API
+version: "1.0"
+mode: full
+workers:
+  - watch
+capabilities:
+  - http
+  - rate_limit
+  - retry
+external_bins: []
+rate_limit:
+  requests_per_minute: 1000
+  max_concurrency: 10
+default_sinks:
+  - json
+export:
+  entry_worker: watch
+  entry_action: poll
+  default_sink: json
+  extra_assets: []

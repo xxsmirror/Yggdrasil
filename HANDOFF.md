@@ -6,6 +6,51 @@
 - Slice 0 (Stage 2): **DONE — pending user confirmation for first atomic Git commit.**
 - Slice 1 (storage layer): **DONE — pending user confirmation for Git commit.**
 - Slice 2 (capabilities + plugin_loader): **DONE — pending user confirmation for Git commit.**
+- Slice 3 (runtime workers + CLI + validation targets): **DONE — pending user confirmation for Git commit.**
+
+## Slice 3 Completion Record
+- `src/yggdrasil/runtime/workers/_dispatch.py` — shared *pure* helpers only (no worker classes,
+  no cross-worker imports, no `BaseCrawler` god-class per 20-coding-standards.md):
+  - `execute_plugin(mode, ...)` — dispatches `lite` (`parser.parse(artifact, raw_bytes)`) vs
+    `full` (`connector.run(task, ctx)`); raises `ContractViolationError` on bad mode/missing module.
+  - `persist_plugin_result(...)` — writes records (via injectable `record_writer`), converts
+    `next_tasks` into full `Task` with `parent_task_id` set + `dedupe_succeeded=True` (graph
+    traversal dedup + loop prevention), appends events.
+  - `classify_error` / `mark_failed_safe` — classifies retryable (network/429/5xx/transient) vs
+    non-retryable (404, undeclared capability, contract violation) and records via `TaskStore.mark_failed`.
+- `src/yggdrasil/runtime/workers/graph/graph.py` — `GraphWorker`: claims only `worker_type="graph"`.
+  `lite` fetches via gated `ctx.http`, persists via `ArtifactStore`, calls `parser.parse`;
+  `full` calls `connector.run`. `run_once(now=...)` + `run_until_empty(max_tasks, now=...)`.
+- `src/yggdrasil/runtime/workers/watch/watch.py` — `WatchWorker`: claims only `worker_type="watch"`,
+  lite/full dual mode. Core **diff**: consults `RecordStore.latest(site_id, entity_key)` and only
+  writes a record + appends `event_type="diff_detected"` on first sight or `content_hash` change;
+  unchanged entities are skipped silently. On a *real change* it derives a `worker_type="graph"`
+  task (cross-workshop dispatch purely via the `TaskStore` ledger — watch never imports graph).
+  `run_once` / `run_until_empty`.
+- Worker isolation: `watch` and `graph` live in separate subpackages and import **zero** from each
+  other; both import only `runtime.workers._dispatch` (not a worker subpackage) — verified by
+  `tests/architecture/` AST audit.
+- `src/yggdrasil/runtime/cli.py` — unified `ygg` control plane: `--data-dir` (env `YGG_DATA_DIR`,
+  fallback `./.ygg_data`) + `--sites-dir` (default `./sites`); `site list`, `enqueue`,
+  `run --worker <watch|graph> [--once|--max-tasks N]`, `status` (per-status counts, total records,
+  last 5 read-only events).
+- Target A `sites/target_static_html/` (`lite`, `workers:[graph]`, caps `[http, rate_limit, retry]`):
+  3 interlinked static-HTML pages; parser extracts content + outgoing links → graph traversal that
+  crawls each page once and dedupes back-links (no infinite loop).
+- Target B `sites/target_paginated_api/` (`full`, `workers:[watch]`, caps `[http, rate_limit, retry]`,
+  manifest+connector+parser+schema): `next_cursor`-paginated JSON ranking API; watch diffing yields
+  round1 = all-new diffs, round2 = 0 diffs, round3 = exactly 1 diff + 1 derived graph task.
+- Both targets use only stdlib + `yggdrasil.contracts` (no `httpx`/`sqlite3`/etc.) — AST-audited.
+- Tests: `tests/runtime/` (dispatch, graph worker incl. non-graph skip, watch worker 3-round diff,
+  CLI end-to-end via Typer `CliRunner`) + `tests/integration/test_slice3_targets.py` (drives the
+  shipped targets end-to-end). All offline (`httpx.MockTransport` + `tmp_path` + explicit UTC
+  `now`; zero real network, zero `time.sleep()`).
+- Verification (Conda env `Yggdrasil`): `ruff check src tests` → **All checks passed**;
+  `ygg --help` → prints `enqueue`/`run`/`status`/`site`; `pytest -q` → **115 passed in ~3.3s**
+  (includes `tests/architecture/` AST boundary linter + `tests/contracts/` + storage + caps).
+- Scope respected: no Playwright/browser capability, no `workers/media`, no `exporter/`;
+  `contracts/` and `storage/` untouched; `capabilities/` untouched.
+
 
 ## Slice 2 Completion Record
 - `src/yggdrasil/capabilities/proxy.py` — proxy read ONLY from `YGG_HTTP_PROXY`/`YGG_HTTPS_PROXY`
@@ -104,13 +149,15 @@
 - **Slice 4**: Heavy capabilities (`browser` via Playwright, `media` worker + resumable download), validated with Target C (dynamic page) and Target D (large file + cross-worker dispatch) + fault-injection suite.
 - **Slice 5**: `exporter/` commercial packager + Excel/CSV sinks + clean-environment export smoke test.
 
-## Active Slice Scope (Next: Slice 3)
-- Allowed paths (Slice 2, now complete): `src/yggdrasil/capabilities/**`,
-  `src/yggdrasil/runtime/plugin_loader.py`, `runtime/__init__.py` exports,
-  `tests/capabilities/**`, `tests/runtime/test_plugin_loader.py`, `HANDOFF.md`.
-- Forbidden in Slice 2: workers/watch|graph|media, full CLI commands, Playwright
-  browser capability, exporter/. storage/, sites/_template/ untouched;
-  contracts/ extended only additively (reported).
+## Active Slice Scope (Next: Slice 4)
+- Slice 3 (now complete) touched: `src/yggdrasil/runtime/**` (workers/_dispatch, workers/graph,
+  workers/watch, cli), `sites/target_static_html/**`, `sites/target_paginated_api/**`,
+  `tests/runtime/**`, `tests/integration/**`, `HANDOFF.md`.
+- Forbidden in Slice 3 (respected): Playwright/browser capability, `workers/media`, `exporter/`;
+  `contracts/`, `storage/`, `capabilities/` untouched.
+- Next (Slice 4): heavy capabilities — `browser` via Playwright, `media` worker + resumable
+  download, validated with Target C (dynamic page) and Target D (large file + cross-worker
+  dispatch) + fault-injection suite.
 
 ## Acceptance Criteria for Slice 0
 1. `pip install -e ".[dev]"` succeeds inside Conda env `Yggdrasil`. ✅
