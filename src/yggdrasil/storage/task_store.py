@@ -1,0 +1,474 @@
+"""TaskStore — SQLite WAL persistent task ledger.
+
+Implements the state machine defined in ``docs/spec.md`` section 2:
+
+* Mandatory WAL pragmas (``journal_mode=WAL``, ``busy_timeout=5000``,
+  ``synchronous=NORMAL``, ``foreign_keys=ON``).
+* ``enqueue`` idempotency deduplication (active tasks always; succeeded tasks
+  only when ``dedupe_succeeded=True``).
+* ``claim_next`` executed inside a single ``BEGIN IMMEDIATE`` transaction that
+  first reclaims this ``worker_type``'s expired leases, then claims the next
+  eligible task ordered by ``priority ASC, next_run_at ASC, created_at ASC``.
+* ``renew_lease`` / ``mark_succeeded`` / ``mark_failed`` with strict
+  ``lease_owner`` fencing (``LeaseOwnershipError`` on mismatch), exponential
+  backoff with a deterministic ``jitter=0.0`` mode, dead-letter isolation, and
+  1000-char error truncation.
+
+All time-dependent methods accept an injectable UTC ``now`` so tests run fully
+deterministically without ``time.sleep()``.
+"""
+
+from __future__ import annotations
+
+import json
+import random
+import sqlite3
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from yggdrasil.contracts.errors import LeaseOwnershipError
+from yggdrasil.contracts.task import Task
+
+# Statuses considered "active" for idempotency deduplication.
+_ACTIVE_STATUSES: tuple[str, ...] = ("pending", "leased", "retry_wait")
+_SUCCEEDED_STATUS = "succeeded"
+_CLAIM_ORDER = "priority ASC, next_run_at ASC, created_at ASC"
+
+
+def _to_utc(dt: datetime) -> datetime:
+    """Normalize a datetime to aware UTC (naive values are treated as UTC)."""
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _iso(dt: datetime) -> str:
+    """Render a datetime as a canonical ISO-8601 UTC string.
+
+    All stored timestamps share this single format so lexicographic ordering in
+    SQLite matches chronological ordering (used by ``ORDER BY`` and the
+    ``lease_expires_at < now`` comparison).
+    """
+    return _to_utc(dt).isoformat()
+
+
+def _parse_dt(value: str | None) -> datetime | None:
+    if value is None:
+        return None
+    return datetime.fromisoformat(value)
+
+
+def _now_or(now: datetime | None) -> datetime:
+    return _to_utc(now) if now is not None else datetime.now(UTC)
+
+
+class TaskStore:
+    """SQLite WAL-backed persistent ledger of :class:`Task` records."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        self._apply_pragmas()
+        self._create_schema()
+
+    # -- connection / schema -------------------------------------------------
+
+    def _apply_pragmas(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute("PRAGMA journal_mode=WAL;")
+        cur.execute("PRAGMA busy_timeout=5000;")
+        cur.execute("PRAGMA synchronous=NORMAL;")
+        cur.execute("PRAGMA foreign_keys=ON;")
+        cur.close()
+
+    def _create_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tasks (
+                task_id          TEXT PRIMARY KEY,
+                site_id          TEXT NOT NULL,
+                worker_type      TEXT NOT NULL,
+                action           TEXT NOT NULL,
+                target_url       TEXT,
+                params           TEXT NOT NULL,
+                idempotency_key  TEXT NOT NULL,
+                priority         INTEGER NOT NULL,
+                status           TEXT NOT NULL,
+                attempt          INTEGER NOT NULL,
+                max_attempts     INTEGER NOT NULL,
+                lease_owner      TEXT,
+                lease_expires_at TEXT,
+                next_run_at      TEXT NOT NULL,
+                parent_task_id   TEXT,
+                last_error       TEXT,
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL
+            );
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_claim "
+            "ON tasks(worker_type, status, next_run_at, priority, created_at);"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_tasks_idem "
+            "ON tasks(idempotency_key, status);"
+        )
+        cur.close()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    # -- row conversion ------------------------------------------------------
+
+    @staticmethod
+    def _row_to_task(row: sqlite3.Row) -> Task:
+        return Task(
+            task_id=row["task_id"],
+            site_id=row["site_id"],
+            worker_type=row["worker_type"],  # type: ignore[arg-type]
+            action=row["action"],
+            target_url=row["target_url"],
+            params=json.loads(row["params"]),
+            idempotency_key=row["idempotency_key"],
+            priority=row["priority"],
+            status=row["status"],  # type: ignore[arg-type]
+            attempt=row["attempt"],
+            max_attempts=row["max_attempts"],
+            lease_owner=row["lease_owner"],
+            lease_expires_at=_parse_dt(row["lease_expires_at"]),
+            next_run_at=_parse_dt(row["next_run_at"]),  # type: ignore[arg-type]
+            parent_task_id=row["parent_task_id"],
+            last_error=row["last_error"],
+            created_at=_parse_dt(row["created_at"]),  # type: ignore[arg-type]
+            updated_at=_parse_dt(row["updated_at"]),  # type: ignore[arg-type]
+        )
+
+    # -- enqueue -------------------------------------------------------------
+
+    def enqueue(
+        self,
+        task: Task,
+        dedupe_succeeded: bool = False,
+        now: datetime | None = None,
+    ) -> tuple[str, bool]:
+        """Insert a task unless an active (or, optionally, succeeded) task with
+        the same ``idempotency_key`` already exists.
+
+        Returns ``(task_id, inserted)`` — ``inserted`` is ``False`` when the
+        request was deduplicated against an existing task.
+        """
+        ts = _now_or(now)
+        cur = self._conn.cursor()
+        try:
+            # Active-task deduplication (always).
+            cur.execute(
+                "SELECT task_id FROM tasks "
+                "WHERE idempotency_key = ? AND status IN ({}) "
+                "ORDER BY created_at DESC LIMIT 1;".format(
+                    ",".join("?" for _ in _ACTIVE_STATUSES)
+                ),
+                (task.idempotency_key, *_ACTIVE_STATUSES),
+            )
+            row = cur.fetchone()
+            if row is not None:
+                return row["task_id"], False
+
+            # Succeeded-task deduplication (opt-in).
+            if dedupe_succeeded:
+                cur.execute(
+                    "SELECT task_id FROM tasks "
+                    "WHERE idempotency_key = ? AND status = ? "
+                    "ORDER BY created_at DESC LIMIT 1;",
+                    (task.idempotency_key, _SUCCEEDED_STATUS),
+                )
+                row = cur.fetchone()
+                if row is not None:
+                    return row["task_id"], False
+
+            cur.execute(
+                """
+                INSERT INTO tasks (
+                    task_id, site_id, worker_type, action, target_url, params,
+                    idempotency_key, priority, status, attempt, max_attempts,
+                    lease_owner, lease_expires_at, next_run_at, parent_task_id,
+                    last_error, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    task.task_id,
+                    task.site_id,
+                    task.worker_type,
+                    task.action,
+                    task.target_url,
+                    json.dumps(task.params, ensure_ascii=False),
+                    task.idempotency_key,
+                    task.priority,
+                    "pending",
+                    task.attempt,
+                    task.max_attempts,
+                    None,
+                    None,
+                    _iso(task.next_run_at),
+                    task.parent_task_id,
+                    task.last_error,
+                    _iso(ts),
+                    _iso(ts),
+                ),
+            )
+            return task.task_id, True
+        finally:
+            cur.close()
+
+    # -- claim ---------------------------------------------------------------
+
+    def claim_next(
+        self,
+        worker_type: str,
+        lease_owner: str,
+        lease_ttl_seconds: int = 60,
+        now: datetime | None = None,
+    ) -> Task | None:
+        """Atomically reclaim expired leases and claim one eligible task.
+
+        Runs inside a single ``BEGIN IMMEDIATE`` transaction so concurrent
+        callers serialize cleanly (no double-claim, no deadlock).
+        """
+        ts = _now_or(now)
+        now_iso = _iso(ts)
+        cur = self._conn.cursor()
+        try:
+            cur.execute("BEGIN IMMEDIATE;")
+
+            # Step 1: reclaim expired leases for this worker_type.
+            cur.execute(
+                "SELECT task_id, attempt, max_attempts FROM tasks "
+                "WHERE worker_type = ? AND status = 'leased' "
+                "AND lease_expires_at IS NOT NULL "
+                "AND lease_expires_at < ?;",
+                (worker_type, now_iso),
+            )
+            for r in cur.fetchall():
+                if r["attempt"] >= r["max_attempts"]:
+                    cur.execute(
+                        "UPDATE tasks SET status = 'dead_letter', "
+                        "lease_owner = NULL, lease_expires_at = NULL, "
+                        "last_error = 'Lease expired', updated_at = ? "
+                        "WHERE task_id = ?;",
+                        (now_iso, r["task_id"]),
+                    )
+                else:
+                    cur.execute(
+                        "UPDATE tasks SET status = 'pending', "
+                        "lease_owner = NULL, lease_expires_at = NULL, "
+                        "next_run_at = ?, last_error = 'Lease expired', "
+                        "updated_at = ? WHERE task_id = ?;",
+                        (now_iso, now_iso, r["task_id"]),
+                    )
+
+            # Step 2: claim the next eligible task.
+            cur.execute(
+                "SELECT * FROM tasks "
+                "WHERE worker_type = ? AND status IN ('pending', 'retry_wait') "
+                "AND next_run_at <= ? "
+                f"ORDER BY {_CLAIM_ORDER} LIMIT 1;",
+                (worker_type, now_iso),
+            )
+            row = cur.fetchone()
+            if row is None:
+                cur.execute("COMMIT;")
+                return None
+
+            new_expires = _iso(ts + timedelta(seconds=lease_ttl_seconds))
+            cur.execute(
+                "UPDATE tasks SET status = 'leased', attempt = attempt + 1, "
+                "lease_owner = ?, lease_expires_at = ?, updated_at = ? "
+                "WHERE task_id = ?;",
+                (lease_owner, new_expires, now_iso, row["task_id"]),
+            )
+            cur.execute("SELECT * FROM tasks WHERE task_id = ?;", (row["task_id"],))
+            claimed = cur.fetchone()
+            cur.execute("COMMIT;")
+            return self._row_to_task(claimed) if claimed is not None else None
+        except Exception:
+            try:
+                cur.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            cur.close()
+
+    # -- lease / terminal transitions ---------------------------------------
+
+    def renew_lease(
+        self,
+        task_id: str,
+        lease_owner: str,
+        extend_seconds: int,
+        now: datetime | None = None,
+    ) -> None:
+        ts = _now_or(now)
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT status, lease_owner FROM tasks WHERE task_id = ?;",
+                (task_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise LeaseOwnershipError(f"Task {task_id!r} not found")
+            if row["status"] != "leased" or row["lease_owner"] != lease_owner:
+                raise LeaseOwnershipError(
+                    f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
+                )
+            cur.execute(
+                "UPDATE tasks SET lease_expires_at = ?, updated_at = ? "
+                "WHERE task_id = ?;",
+                (_iso(ts + timedelta(seconds=extend_seconds)), _iso(ts), task_id),
+            )
+        finally:
+            cur.close()
+
+    def mark_succeeded(
+        self,
+        task_id: str,
+        lease_owner: str,
+        now: datetime | None = None,
+    ) -> None:
+        ts = _now_or(now)
+        now_iso = _iso(ts)
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT status, lease_owner FROM tasks WHERE task_id = ?;",
+                (task_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise LeaseOwnershipError(f"Task {task_id!r} not found")
+            if row["status"] != "leased" or row["lease_owner"] != lease_owner:
+                raise LeaseOwnershipError(
+                    f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
+                )
+            cur.execute(
+                "UPDATE tasks SET status = 'succeeded', lease_owner = NULL, "
+                "lease_expires_at = NULL, updated_at = ? WHERE task_id = ?;",
+                (now_iso, task_id),
+            )
+        finally:
+            cur.close()
+
+    def mark_failed(
+        self,
+        task_id: str,
+        lease_owner: str,
+        error_msg: str,
+        retryable: bool = True,
+        base_delay: int = 30,
+        max_delay: int = 3600,
+        jitter: float = 0.0,
+        now: datetime | None = None,
+    ) -> None:
+        ts = _now_or(now)
+        now_iso = _iso(ts)
+        truncated = (error_msg or "")[:1000]
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT status, lease_owner, attempt, max_attempts "
+                "FROM tasks WHERE task_id = ?;",
+                (task_id,),
+            )
+            row = cur.fetchone()
+            if row is None:
+                raise LeaseOwnershipError(f"Task {task_id!r} not found")
+            if row["status"] != "leased" or row["lease_owner"] != lease_owner:
+                raise LeaseOwnershipError(
+                    f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
+                )
+            attempt = row["attempt"]
+            can_retry = retryable and attempt < row["max_attempts"]
+            if can_retry:
+                delay = min(base_delay * (2 ** (attempt - 1)), max_delay)
+                if jitter > 0:
+                    delay += random.uniform(0, jitter)
+                next_run = _iso(ts + timedelta(seconds=delay))
+                cur.execute(
+                    "UPDATE tasks SET status = 'retry_wait', next_run_at = ?, "
+                    "lease_owner = NULL, lease_expires_at = NULL, "
+                    "last_error = ?, updated_at = ? WHERE task_id = ?;",
+                    (next_run, truncated, now_iso, task_id),
+                )
+            else:
+                cur.execute(
+                    "UPDATE tasks SET status = 'dead_letter', lease_owner = NULL, "
+                    "lease_expires_at = NULL, last_error = ?, "
+                    "updated_at = ? WHERE task_id = ?;",
+                    (truncated, now_iso, task_id),
+                )
+        finally:
+            cur.close()
+
+    # -- read helpers --------------------------------------------------------
+
+    def get_task(self, task_id: str) -> Task | None:
+        cur = self._conn.cursor()
+        try:
+            cur.execute("SELECT * FROM tasks WHERE task_id = ?;", (task_id,))
+            row = cur.fetchone()
+            return self._row_to_task(row) if row is not None else None
+        finally:
+            cur.close()
+
+    def list_tasks(
+        self,
+        worker_type: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Task]:
+        query = "SELECT * FROM tasks"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if worker_type is not None:
+            clauses.append("worker_type = ?")
+            params.append(worker_type)
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY created_at ASC LIMIT ? OFFSET ?;"
+        params.extend([limit, offset])
+        cur = self._conn.cursor()
+        try:
+            cur.execute(query, params)
+            return [self._row_to_task(r) for r in cur.fetchall()]
+        finally:
+            cur.close()
+
+    def count_by_status(self, status: str) -> int:
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT COUNT(*) AS c FROM tasks WHERE status = ?;", (status,)
+            )
+            return int(cur.fetchone()["c"])
+        finally:
+            cur.close()
+
+    def count_all(self) -> int:
+        cur = self._conn.cursor()
+        try:
+            cur.execute("SELECT COUNT(*) AS c FROM tasks;")
+            return int(cur.fetchone()["c"])
+        finally:
+            cur.close()
+
+
+
+

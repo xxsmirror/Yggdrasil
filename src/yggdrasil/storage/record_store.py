@@ -1,0 +1,273 @@
+"""RecordStore & EventStore — SQLite WAL structured record library and
+read-only event ledger.
+
+* :class:`RecordStore` persists versioned :class:`~yggdrasil.contracts.record.Record`
+  objects and lets callers fetch the latest record for a ``(site_id,
+  entity_key)`` (used by future Watch diffing) or list records per site.
+* :class:`EventStore` is an **append-only** audit ledger. It exposes only
+  append + query helpers and contains no scheduling logic whatsoever.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from yggdrasil.contracts.event import Event
+from yggdrasil.contracts.record import Record
+
+
+def _utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _iso(dt: datetime) -> str:
+    return _utc(dt).isoformat()
+
+
+def _parse_dt(value: str) -> datetime:
+    return datetime.fromisoformat(value)
+
+
+def _apply_pragmas(conn: sqlite3.Connection) -> None:
+    cur = conn.cursor()
+    cur.execute("PRAGMA journal_mode=WAL;")
+    cur.execute("PRAGMA busy_timeout=5000;")
+    cur.execute("PRAGMA synchronous=NORMAL;")
+    cur.execute("PRAGMA foreign_keys=ON;")
+    cur.close()
+
+
+class RecordStore:
+    """SQLite WAL store for structured :class:`Record` objects."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        _apply_pragmas(self._conn)
+        self._create_schema()
+
+    def _create_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS records (
+                record_id      TEXT PRIMARY KEY,
+                site_id        TEXT NOT NULL,
+                task_id        TEXT NOT NULL,
+                artifact_id    TEXT,
+                schema_id      TEXT NOT NULL,
+                schema_version TEXT NOT NULL,
+                entity_key     TEXT NOT NULL,
+                content_hash   TEXT NOT NULL,
+                data           TEXT NOT NULL,
+                extracted_at   TEXT NOT NULL
+            );
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_site_entity "
+            "ON records(site_id, entity_key, extracted_at);"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_site ON records(site_id);"
+        )
+        cur.close()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @staticmethod
+    def _row_to_record(row: sqlite3.Row) -> Record:
+        return Record(
+            record_id=row["record_id"],
+            site_id=row["site_id"],
+            task_id=row["task_id"],
+            artifact_id=row["artifact_id"],
+            schema_id=row["schema_id"],
+            schema_version=row["schema_version"],
+            entity_key=row["entity_key"],
+            content_hash=row["content_hash"],
+            data=json.loads(row["data"]),
+            extracted_at=_parse_dt(row["extracted_at"]),
+        )
+
+    def save(self, record: Record) -> None:
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                """
+                INSERT INTO records (
+                    record_id, site_id, task_id, artifact_id, schema_id,
+                    schema_version, entity_key, content_hash, data, extracted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(record_id) DO UPDATE SET
+                    site_id = excluded.site_id,
+                    task_id = excluded.task_id,
+                    artifact_id = excluded.artifact_id,
+                    schema_id = excluded.schema_id,
+                    schema_version = excluded.schema_version,
+                    entity_key = excluded.entity_key,
+                    content_hash = excluded.content_hash,
+                    data = excluded.data,
+                    extracted_at = excluded.extracted_at
+                """,
+                (
+                    record.record_id,
+                    record.site_id,
+                    record.task_id,
+                    record.artifact_id,
+                    record.schema_id,
+                    record.schema_version,
+                    record.entity_key,
+                    record.content_hash,
+                    json.dumps(record.data, ensure_ascii=False),
+                    _iso(record.extracted_at),
+                ),
+            )
+        finally:
+            cur.close()
+
+    def latest(self, site_id: str, entity_key: str) -> Record | None:
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT * FROM records "
+                "WHERE site_id = ? AND entity_key = ? "
+                "ORDER BY extracted_at DESC, record_id DESC LIMIT 1;",
+                (site_id, entity_key),
+            )
+            row = cur.fetchone()
+            return self._row_to_record(row) if row is not None else None
+        finally:
+            cur.close()
+
+    def list_by_site(self, site_id: str, limit: int = 100, offset: int = 0) -> list[Record]:
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT * FROM records WHERE site_id = ? "
+                "ORDER BY extracted_at DESC, record_id DESC LIMIT ? OFFSET ?;",
+                (site_id, limit, offset),
+            )
+            return [self._row_to_record(r) for r in cur.fetchall()]
+        finally:
+            cur.close()
+
+class EventStore:
+    """Append-only, read-query event ledger (audit only — never schedules)."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self._conn = sqlite3.connect(str(self.db_path), isolation_level=None)
+        self._conn.row_factory = sqlite3.Row
+        _apply_pragmas(self._conn)
+        self._create_schema()
+
+    def _create_schema(self) -> None:
+        cur = self._conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                event_id   TEXT PRIMARY KEY,
+                event_type TEXT NOT NULL,
+                severity   TEXT NOT NULL,
+                site_id    TEXT NOT NULL,
+                task_id    TEXT,
+                message    TEXT NOT NULL,
+                metadata   TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_site "
+            "ON events(site_id, created_at);"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_events_type "
+            "ON events(event_type, created_at);"
+        )
+        cur.close()
+
+    def close(self) -> None:
+        self._conn.close()
+
+    @staticmethod
+    def _row_to_event(row: sqlite3.Row) -> Event:
+        return Event(
+            event_id=row["event_id"],
+            event_type=row["event_type"],  # type: ignore[arg-type]
+            severity=row["severity"],  # type: ignore[arg-type]
+            site_id=row["site_id"],
+            task_id=row["task_id"],
+            message=row["message"],
+            metadata=json.loads(row["metadata"]),
+            created_at=_parse_dt(row["created_at"]),
+        )
+
+    def append(self, event: Event) -> None:
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                """
+                INSERT INTO events (
+                    event_id, event_type, severity, site_id, task_id,
+                    message, metadata, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event.event_id,
+                    event.event_type,
+                    event.severity,
+                    event.site_id,
+                    event.task_id,
+                    event.message,
+                    json.dumps(event.metadata, ensure_ascii=False),
+                    _iso(event.created_at),
+                ),
+            )
+        finally:
+            cur.close()
+
+    def query(
+        self,
+        event_type: str | None = None,
+        site_id: str | None = None,
+        task_id: str | None = None,
+        severity: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[Event]:
+        query = "SELECT * FROM events"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if event_type is not None:
+            clauses.append("event_type = ?")
+            params.append(event_type)
+        if site_id is not None:
+            clauses.append("site_id = ?")
+            params.append(site_id)
+        if task_id is not None:
+            clauses.append("task_id = ?")
+            params.append(task_id)
+        if severity is not None:
+            clauses.append("severity = ?")
+            params.append(severity)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY created_at ASC, event_id ASC LIMIT ? OFFSET ?;"
+        params.extend([limit, offset])
+        cur = self._conn.cursor()
+        try:
+            cur.execute(query, params)
+            return [self._row_to_event(r) for r in cur.fetchall()]
+        finally:
+            cur.close()
+
