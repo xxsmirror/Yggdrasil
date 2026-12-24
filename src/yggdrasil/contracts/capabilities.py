@@ -51,6 +51,21 @@ class CapabilityContext(Protocol):
     def artifact_writer(self) -> Any: ...
 
 
+@runtime_checkable
+class BrowserCookiePort(Protocol):
+    """Session-handoff contract between the browser and HTTP capabilities.
+
+    A browser backend (login flow) exports its session cookies via
+    :meth:`export_cookies`; those cookies are then handed to an
+    :class:`~yggdrasil.capabilities.http.HTTPClient` via ``cookies=`` so a
+    subsequent HTTP request reuses the authenticated session. Symmetric
+    :meth:`set_cookies` lets HTTP inject cookies into a browser session.
+    """
+
+    def export_cookies(self) -> dict[str, str]: ...
+    def set_cookies(self, cookies: dict[str, str]) -> None: ...
+
+
 class GatedCapabilityContext:
     """Enforces manifest capability declarations at runtime.
 

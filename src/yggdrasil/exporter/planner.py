@@ -161,6 +161,11 @@ def plan_export(
     # 2) the ONE worker actually used (never the others).
     files.append(f"{_SRC}/runtime/workers/{resolved_worker}/__init__.py")
     files.append(f"{_SRC}/runtime/workers/{resolved_worker}/{resolved_worker}.py")
+    # The media worker package imports its helper modules (downloader + binary)
+    # from its own __init__.py, so they must ship alongside media.py.
+    if resolved_worker == "media":
+        files.append(f"{_SRC}/runtime/workers/media/downloader.py")
+        files.append(f"{_SRC}/runtime/workers/media/binary.py")
 
     # 3) capabilities: only what the site declared (http pulls its siblings).
     files.append(f"{_SRC}/capabilities/__init__.py")

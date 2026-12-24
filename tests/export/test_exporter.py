@@ -350,3 +350,82 @@ def test_export_pyproject_has_reasonable_version_constraints(tmp_path: Path) -> 
     assert "pydantic" in pyproject_text
     assert "pyyaml" in pyproject_text
 
+
+# --------------------------------------------------------------------------
+# Slice 6A — full plugin without parser.py exports cleanly
+# --------------------------------------------------------------------------
+
+
+def _write_full_site_no_parser(sites_root: Path, site_id: str) -> None:
+    base = sites_root / site_id
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "manifest.yaml").write_text(
+        f"site_id: {site_id}\nname: Full\nversion: '1.0'\nmode: full\nworkers: [watch]\n"
+        "capabilities: [http]\nexternal_bins: []\n"
+        "rate_limit: {requests_per_minute: 30, max_concurrency: 2}\n"
+        "default_sinks: [json]\n"
+        "export: {entry_worker: watch, entry_action: poll, default_sink: json, extra_assets: []}\n",
+        encoding="utf-8",
+    )
+    (base / "connector.py").write_text(
+        "def connect():\n    return object()\n", encoding="utf-8"
+    )
+
+
+def test_export_full_site_without_parser_exports_cleanly(tmp_path: Path) -> None:
+    """A full plugin with no parser.py must export (and not ship a parser.py)."""
+    sites = tmp_path / "sites"
+    _write_full_site_no_parser(sites, "full_noparser")
+
+    out = tmp_path / "out"
+    plan = plan_export(sites, "full_noparser", sink="jsonl")
+    build_export(plan, out, overwrite=True, sites_dir=sites)
+
+    # No parser.py shipped, connector.py shipped.
+    rels = _rel_files(out)
+    assert not any(r.endswith("parser.py") for r in rels)
+    assert any("connector.py" in r for r in rels)
+    # The audit manifest reflects what was included.
+    manifest_doc = json.loads((out / "export_manifest.json").read_text(encoding="utf-8"))
+    assert manifest_doc["site_id"] == "full_noparser"
+
+
+def test_export_media_worker_includes_helper_modules(tmp_path: Path) -> None:
+    """A media-worker export must ship downloader.py + binary.py (media/__init__ imports them)."""
+    out = tmp_path / "media_out"
+    plan = plan_export(SITES, "target_media_pipeline", worker="media", sink="jsonl")
+    build_export(plan, out, overwrite=True)
+
+    rels = _rel_files(out)
+    assert any("runtime/workers/media/media.py" in r for r in rels)
+    assert any("runtime/workers/media/downloader.py" in r for r in rels)
+    assert any("runtime/workers/media/binary.py" in r for r in rels)
+    # Other workers are still trimmed away.
+    _assert_absent(out, "workers/watch", "workers/graph")
+
+
+def test_blackbox_media_worker_package_imports_cleanly(tmp_path: Path) -> None:
+    """The exported media worker package must import in a clean subprocess
+    (proves downloader.py + binary.py ship alongside media.py)."""
+    out = tmp_path / "media_bb"
+    plan = plan_export(SITES, "target_media_pipeline", worker="media", sink="jsonl")
+    build_export(plan, out, overwrite=True)
+    exported_src = str((out / "src").resolve())
+
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, r'{exported_src}')\n"
+        "for f in list(sys.meta_path):\n"
+        "    if 'editable' in type(f).__name__.lower():\n"
+        "        sys.meta_path.remove(f)\n"
+        "import yggdrasil.runtime.workers.media as m\n"
+        "print(m.MediaWorker, m.ResumableDownloader)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(out), env=_clean_env(), capture_output=True, text=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "MediaWorker" in proc.stdout
+    assert "ResumableDownloader" in proc.stdout
+

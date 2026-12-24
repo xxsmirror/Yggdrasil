@@ -12,6 +12,7 @@ import re
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from yggdrasil.capabilities.http import StreamedResponse
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.workers.media import MediaWorker, ResumableDownloader
 from yggdrasil.storage.artifact_store import ArtifactStore
@@ -318,3 +319,60 @@ def test_media_lease_renewal_uses_fresh_clock(tmp_path: Path) -> None:
             )
     finally:
         env.close()
+
+
+# --------------------------------------------------------------------------
+# Slice 6A — MediaWorker reuses the unified HTTPClient.stream_get stack
+# --------------------------------------------------------------------------
+
+
+class _FakeStreamClient:
+    """An HTTPClient stand-in whose stream_get serves a fixed body offline."""
+
+    def __init__(self, body: bytes) -> None:
+        self.body = body
+        self.calls: list[dict[str, object]] = []
+
+    def stream_get(self, url, *, headers, chunk_size, timeout):
+        self.calls.append({"url": url, "headers": dict(headers)})
+        return StreamedResponse(
+            200,
+            {"Content-Length": str(len(self.body)), "Content-Type": "application/pdf"},
+            iter([self.body]),
+            None,
+        )
+
+
+def test_media_worker_reuses_http_client_stream_get(tmp_path: Path) -> None:
+    """No injected RangeTransport -> MediaWorker streams via HTTPClient.stream_get."""
+    body = _make_body(2_000)
+    fake_client = _FakeStreamClient(body)
+
+    task_store = TaskStore(tmp_path / "tasks.db")
+    store = ArtifactStore(tmp_path / "artifacts")
+    record_store = RecordStore(tmp_path / "records.db")
+    event_store = EventStore(tmp_path / "events.db")
+
+    worker = MediaWorker(
+        task_store=task_store,
+        artifact_store=store,
+        record_store=record_store,
+        event_store=event_store,
+        http_client=fake_client,
+        lease_owner="media-stream",
+    )
+    try:
+        _enqueue_media(task_store, "https://media.test/stream.pdf", body=body)
+        processed = worker.run_once(now=NOW)
+        assert processed is not None
+        task = task_store.get_task(processed.task_id)
+        assert task.status == "succeeded"
+        # The unified streaming path was exercised (not httpx directly).
+        assert fake_client.calls and fake_client.calls[0]["url"] == "https://media.test/stream.pdf"
+        artifacts = list(store.root.rglob("*.pdf"))
+        assert len(artifacts) == 1
+        assert artifacts[0].read_bytes() == body
+    finally:
+        task_store.close()
+        record_store.close()
+        event_store.close()

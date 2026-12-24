@@ -105,6 +105,39 @@ def test_full_mode_missing_connector_raises(tmp_path: Path) -> None:
         load_plugin(tmp_path, "brokenfull")
 
 
+def test_full_mode_parser_is_optional(tmp_path: Path) -> None:
+    """A full plugin with NO parser.py loads fine (parser is None, connector drives)."""
+    base = tmp_path / "nofullparser"
+    base.mkdir()
+    (base / "manifest.yaml").write_text(
+        "site_id: nofullparser\nname: N\nversion: '1.0'\nmode: full\nworkers: [watch]\n"
+        "capabilities: [http]\nexternal_bins: []\nrate_limit:\n  requests_per_minute: 30\n"
+        "  max_concurrency: 2\ndefault_sinks: [json]\nexport:\n  entry_worker: watch\n"
+        "  entry_action: poll\n  default_sink: json\n  extra_assets: []\n",
+        encoding="utf-8",
+    )
+    (base / "connector.py").write_text("def connect():\n    return object()\n", encoding="utf-8")
+    plugin = load_plugin(tmp_path, "nofullparser")
+    assert plugin["parser"] is None
+    assert plugin["connector"] is not None
+    assert hasattr(plugin["connector"], "connect")
+
+
+def test_lite_mode_missing_parser_raises(tmp_path: Path) -> None:
+    """Lite sites still REQUIRE parser.py (the relaxation is full-only)."""
+    base = tmp_path / "litebroken"
+    base.mkdir()
+    (base / "manifest.yaml").write_text(
+        "site_id: litebroken\nname: L\nversion: '1.0'\nmode: lite\nworkers: [watch]\n"
+        "capabilities: [http]\nexternal_bins: []\nrate_limit:\n  requests_per_minute: 30\n"
+        "  max_concurrency: 2\ndefault_sinks: [json]\nexport:\n  entry_worker: watch\n"
+        "  entry_action: poll\n  default_sink: json\n  extra_assets: []\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(SitePluginError, match="parser.py is required"):
+        load_plugin(tmp_path, "litebroken")
+
+
 def test_invalid_manifest_raises(tmp_path: Path) -> None:
     base = tmp_path / "badmanifest"
     base.mkdir()

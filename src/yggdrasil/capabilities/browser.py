@@ -54,6 +54,8 @@ class BrowserBackend(Protocol):
     def page_title(self, page: Any) -> str: ...
     def page_url(self, page: Any) -> str: ...
     def page_responses(self, page: Any) -> list[BrowserResponse]: ...
+    def export_cookies(self) -> dict[str, str]: ...
+    def set_cookies(self, cookies: dict[str, str]) -> None: ...
     def close_page(self, page: Any) -> None: ...
     def close(self) -> None: ...
 
@@ -98,6 +100,14 @@ class BrowserPage:
         """Type ``text`` into the element matching ``selector``."""
         self._backend.type_text(self._page, selector, text)
 
+    def export_cookies(self) -> dict[str, str]:
+        """Export the browser session cookies as a flat ``name -> value`` map."""
+        return self._backend.export_cookies()
+
+    def set_cookies(self, cookies: dict[str, str]) -> None:
+        """Inject ``cookies`` into the browser session (Browser -> HTTP handoff)."""
+        self._backend.set_cookies(cookies)
+
     def close(self) -> None:
         """Close this page (the backend itself stays usable)."""
         self._backend.close_page(self._page)
@@ -123,6 +133,15 @@ class PlaywrightBrowserBackend:
         self._timeout = timeout
         self._pw: Any = None
         self._browser: Any = None
+        self._cookies: dict[str, str] = {}
+
+    def set_cookies(self, cookies: dict[str, str]) -> None:
+        """Remember cookies for later injection into real browser contexts."""
+        self._cookies.update(cookies)
+
+    def export_cookies(self) -> dict[str, str]:
+        """Return a copy of the accumulated browser session cookies."""
+        return dict(self._cookies)
 
     def _ensure_started(self) -> None:
         """Start playwright + a browser, raising a clear error when missing."""
@@ -146,6 +165,16 @@ class PlaywrightBrowserBackend:
         self._ensure_started()
         page = self._browser.new_page()
         page.set_default_timeout(timeout * 1000)
+        if self._cookies:
+            try:
+                page.context.add_cookies(
+                    [
+                        {"name": name, "value": value, "url": url}
+                        for name, value in self._cookies.items()
+                    ]
+                )
+            except Exception:  # noqa: BLE001, S110 - cookie injection must never break navigation
+                pass
         captured: list[dict[str, Any]] = []
 
         def _on_response(response: Any) -> None:
@@ -239,6 +268,16 @@ class FakeBrowserBackend:
         self._responses = list(responses or [])
         self.clicks: list[tuple[str, str]] = []
         self.actions: list[str] = []
+        self.cookies: dict[str, str] = {}
+
+    def set_cookies(self, cookies: dict[str, str]) -> None:
+        """Inject cookies (Browser -> HTTP handoff; recorded for tests)."""
+        self.cookies.update(cookies)
+        self.actions.append(f"set_cookies:{len(cookies)}")
+
+    def export_cookies(self) -> dict[str, str]:
+        """Return a copy of the accumulated browser session cookies."""
+        return dict(self.cookies)
 
     def open_page(self, url: str, *, timeout: float = DEFAULT_TIMEOUT) -> Any:
         """Return a scripted page handle for ``url`` (records the open)."""
@@ -356,6 +395,14 @@ class BrowserCapability:
     def close(self) -> None:
         """Release the underlying backend."""
         self._backend.close()
+
+    def export_cookies(self) -> dict[str, str]:
+        """Export the browser session cookies for handoff to HTTPClient."""
+        return self._backend.export_cookies()
+
+    def set_cookies(self, cookies: dict[str, str]) -> None:
+        """Inject cookies into the browser session (HTTP -> Browser handoff)."""
+        self._backend.set_cookies(cookies)
 
     def __enter__(self) -> Self:
         return self

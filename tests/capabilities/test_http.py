@@ -6,7 +6,7 @@ import httpx
 import pytest
 
 from tests.capabilities._helpers import FakeClock, FakeSleeper
-from yggdrasil.capabilities.http import HTTPClient, HTTPResponse
+from yggdrasil.capabilities.http import HTTPClient, HTTPResponse, StreamedResponse
 from yggdrasil.capabilities.retry import CircuitOpenError, NonRetryableError
 
 
@@ -152,4 +152,115 @@ def test_uses_injected_clock_for_rate_limiting() -> None:
     client.get("https://example.test/3")
     assert calls["n"] == 3
     assert sleeper.calls and sleeper.calls[0] == pytest.approx(30.0, rel=1e-6)
+    client.close()
+
+
+# --------------------------------------------------------------------------
+# Slice 6A — TLS fingerprint impersonation (curl_cffi) + unified streaming
+# --------------------------------------------------------------------------
+
+
+class _FakeCurlCffi:
+    """Offline stand-in for ``curl_cffi.requests`` (no real TLS/network)."""
+
+    def __init__(self, status: int, body: bytes, headers: dict[str, str]) -> None:
+        self._status = status
+        self._body = body
+        self._headers = headers
+        self.calls: list[dict[str, object]] = []
+
+    def request(self, method, url, *, headers=None, cookies=None, data=None,
+                params=None, timeout=None, impersonate=None):
+        self.calls.append({"method": method, "url": url, "impersonate": impersonate,
+                           "cookies": cookies})
+        return _FakeResponse(self._status, self._body, self._headers, url)
+
+    def get(self, url, *, headers=None, cookies=None, impersonate=None, timeout=None,
+            stream=True, params=None):
+        self.calls.append({"method": "GET", "url": url, "impersonate": impersonate,
+                           "cookies": cookies, "stream": stream})
+        return _FakeStreamResponse(self._status, self._body, self._headers, url)
+
+
+class _FakeResponse:
+    def __init__(self, status, body, headers, url):
+        self.status_code = status
+        self.content = body
+        self.headers = headers
+        self.url = url
+
+
+class _FakeStreamResponse(_FakeResponse):
+    def iter_content(self, chunk_size):
+        for i in range(0, len(self.content), chunk_size):
+            yield self.content[i : i + chunk_size]
+
+    def close(self):
+        return None
+
+
+def test_impersonate_routes_through_curl_cffi_without_import() -> None:
+    fake = _FakeCurlCffi(200, b"impersonated", {"Content-Type": "text/plain"})
+    client = HTTPClient(impersonate_transport=fake, retry={"max_attempts": 1})
+    resp = client.get("https://example.test/secure", impersonate="chrome")
+    assert resp.status_code == 200
+    assert resp.content == b"impersonated"
+    assert fake.calls[0]["impersonate"] == "chrome"
+    client.close()
+
+
+def test_impersonate_missing_curl_cffi_raises_clear_runtime_error(monkeypatch) -> None:
+    import builtins
+
+    real_import = builtins.__import__
+
+    def _blocked(name, *args, **kwargs):
+        if name == "curl_cffi" or name.startswith("curl_cffi."):
+            raise ImportError("No module named 'curl_cffi'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _blocked)
+    client = HTTPClient(retry={"max_attempts": 1})
+    with pytest.raises(RuntimeError, match="curl_cffi is not installed"):
+        client.get("https://example.test/x", impersonate="chrome")
+    client.close()
+
+
+def test_impersonate_still_sanitizes_response_headers() -> None:
+    fake = _FakeCurlCffi(
+        200, b"ok",
+        {"Authorization": "Bearer secret", "Set-Cookie": "sid=1", "Content-Type": "text/plain"},
+    )
+    client = HTTPClient(impersonate_transport=fake, retry={"max_attempts": 1})
+    resp = client.get("https://example.test/secured", impersonate="chrome")
+    assert resp.headers["authorization"] == "***REDACTED***"
+    assert resp.headers["set-cookie"] == "***REDACTED***"
+    assert resp.headers["content-type"] == "text/plain"
+    client.close()
+
+
+def test_stream_get_returns_sanitized_chunked_envelope() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=b"0123456789",
+            headers={"Content-Type": "text/plain", "Set-Cookie": "sid=1"},
+        )
+
+    client = HTTPClient(transport=httpx.MockTransport(handler), retry={"max_attempts": 1})
+    stream = client.stream_get("https://example.test/big", chunk_size=4)
+    assert isinstance(stream, StreamedResponse)
+    assert stream.status_code == 200
+    assert stream.headers["content-type"] == "text/plain"
+    assert stream.headers["set-cookie"] == "***REDACTED***"
+    assert b"".join(stream.iter_chunks(4)) == b"0123456789"
+    client.close()
+
+
+def test_stream_get_impersonate_uses_curl_cffi_streaming() -> None:
+    fake = _FakeCurlCffi(200, b"abcdefghij", {"Content-Type": "application/octet-stream"})
+    client = HTTPClient(impersonate_transport=fake, retry={"max_attempts": 1})
+    stream = client.stream_get("https://example.test/big", impersonate="chrome", chunk_size=3)
+    assert stream.status_code == 200
+    assert b"".join(stream.iter_chunks(3)) == b"abcdefghij"
     client.close()

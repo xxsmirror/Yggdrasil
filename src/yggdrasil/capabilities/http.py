@@ -13,6 +13,7 @@ This module MUST NOT import ``playwright`` / ``browser`` or ``storage``
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -74,6 +75,59 @@ def _content_type(headers: Any) -> str | None:
     return None
 
 
+DEFAULT_CHUNK_SIZE = 64 * 1024
+
+
+class StreamedResponse:
+    """Streaming response envelope returned by :meth:`HTTPClient.stream_get`.
+
+    Satisfies the ``RangeDownload`` protocol structurally (``status_code``,
+    ``headers``, ``iter_chunks``, ``close``) so the media downloader can consume
+    it directly without any adapter.
+    """
+
+    __slots__ = ("_closable", "_iterator", "headers", "status_code")
+
+    def __init__(
+        self,
+        status_code: int,
+        headers: dict[str, str],
+        iterator: Iterator[bytes],
+        closable: Any | None = None,
+    ) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self._iterator = iterator
+        self._closable = closable
+
+    def iter_chunks(self, chunk_size: int) -> Iterator[bytes]:
+        """Yield the response body in ``chunk_size`` byte slices."""
+        if self._iterator is None:
+            return iter(())
+        return self._iterator
+
+    def close(self) -> None:
+        """Release the underlying transport (idempotent)."""
+        if self._closable is not None:
+            try:
+                self._closable.close()
+            except Exception:  # noqa: BLE001, S110 - closing a dead stream is a no-op
+                pass
+        self._iterator = None
+
+
+def _lazy_curl_cffi() -> Any:
+    """Import ``curl_cffi`` lazily, raising a clear error when it is missing."""
+    try:
+        from curl_cffi import requests
+    except ImportError as exc:
+        raise RuntimeError(
+            "curl_cffi is not installed; install the [http] extra "
+            "(pip install yggdrasil[http]) to use TLS fingerprint impersonation"
+        ) from exc
+    return requests
+
+
 class HTTPClient:
     """Site-scoped HTTP client chaining proxy + rate limit + retry + breaker.
 
@@ -103,6 +157,7 @@ class HTTPClient:
         credentials: CredentialProvider | None = None,
         clock: Clock | None = None,
         sleeper: Sleeper | None = None,
+        impersonate_transport: Any | None = None,
     ) -> None:
         self._rate_limiter = RateLimiter(
             requests_per_minute, max_concurrency, clock=clock, sleeper=sleeper
@@ -115,6 +170,7 @@ class HTTPClient:
         self._credentials = credentials or CredentialProvider()
         self._clock = clock or utc_now
         self._sleeper = sleeper
+        self._impersonate_transport = impersonate_transport
         self._owns_client = transport is None
         self._client = self._build_client(transport)
 
@@ -149,9 +205,56 @@ class HTTPClient:
         cookies: dict[str, str] | None = None,
         params: dict[str, Any] | None = None,
         timeout: float | None = 30.0,
+        impersonate: str | None = None,
     ) -> HTTPResponse:
-        """Issue a GET request through the full capability chain."""
-        return self.request("GET", url, headers=headers, cookies=cookies, params=params, timeout=timeout)
+        """Issue a GET request through the full capability chain.
+
+        When ``impersonate`` is given (e.g. ``"chrome"``) the request is routed
+        through ``curl_cffi`` so the TLS/JA3 fingerprint mimics the named
+        browser; see :meth:`request`.
+        """
+        return self.request(
+            "GET", url, headers=headers, cookies=cookies, params=params, timeout=timeout,
+            impersonate=impersonate,
+        )
+
+    def stream_get(
+        self,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+        impersonate: str | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        timeout: float | None = 30.0,
+        params: dict[str, Any] | None = None,
+    ) -> StreamedResponse:
+        """Stream a GET response, reusing proxy / cookies / rate-limit / breaker.
+
+        Returns a :class:`StreamedResponse` carrying the status code, the
+        sanitized response headers, and a chunked byte iterator. The body is
+        never fully buffered in memory — callers pull bytes chunk by chunk,
+        which is exactly what the media downloader's resumable Range loop needs.
+        """
+        merged_headers = self._credentials.auth_headers()
+        if headers:
+            merged_headers.update(headers)
+        cookie_pairs = list(self._credentials.cookies().items())
+        if cookies:
+            cookie_pairs = [*cookie_pairs, *cookies.items()]
+        if cookie_pairs and impersonate is None:
+            merged_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie_pairs)
+
+        self._breaker.before_request()
+        self._rate_limiter.acquire()
+        try:
+            if impersonate is not None:
+                return self._stream_via_curl_cffi(
+                    url, merged_headers, dict(cookies or {}), impersonate, chunk_size, timeout
+                )
+            return self._stream_via_httpx(url, merged_headers, params, chunk_size, timeout)
+        finally:
+            self._rate_limiter.release()
 
     def request(
         self,
@@ -163,6 +266,7 @@ class HTTPClient:
         content: bytes | None = None,
         params: dict[str, Any] | None = None,
         timeout: float | None = 30.0,
+        impersonate: str | None = None,
     ) -> HTTPResponse:
         """Send a request, returning a normalized :class:`HTTPResponse`.
 
@@ -177,23 +281,24 @@ class HTTPClient:
         merged_headers = self._credentials.auth_headers()
         if headers:
             merged_headers.update(headers)
-        # Fold credentials cookies into a single Cookie header (avoids the
-        # deprecated per-request cookies= argument on httpx).
         cookie_pairs = list(self._credentials.cookies().items())
         if cookies:
             cookie_pairs = [*cookie_pairs, *cookies.items()]
-        if cookie_pairs:
+        if cookie_pairs and impersonate is None:
             merged_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie_pairs)
 
         self._breaker.before_request()
         self._rate_limiter.acquire()
         try:
-            return self._retry_policy.execute(
-                lambda: self._attempt(
+            if impersonate is not None:
+                attempt = lambda: self._attempt_impersonated(
+                    method, url, merged_headers, dict(cookies or {}), content, params, timeout, impersonate
+                )
+            else:
+                attempt = lambda: self._attempt(
                     method, url, merged_headers, content, params, timeout
-                ),
-                retryable=self._is_retryable,
-            )
+                )
+            return self._retry_policy.execute(attempt, retryable=self._is_retryable)
         finally:
             self._rate_limiter.release()
 
@@ -250,3 +355,127 @@ class HTTPClient:
         if is_retryable_status(status):
             raise RetryableError(f"retryable status {status} for {url}")
         return normalized
+
+    def _attempt_impersonated(
+        self,
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        cookies: dict[str, str],
+        content: bytes | None,
+        params: dict[str, Any] | None,
+        timeout: float | None,
+        impersonate: str,
+    ) -> HTTPResponse:
+        """Perform one curl_cffi attempt (TLS fingerprint impersonation)."""
+        requests = self._impersonate_transport or _lazy_curl_cffi()
+        try:
+            response = requests.request(
+                method,
+                url,
+                headers=headers,
+                cookies=cookies or None,
+                data=content,
+                params=params,
+                timeout=timeout,
+                impersonate=impersonate,
+            )
+        except Exception:
+            self._breaker.record_result(status=None)
+            raise
+
+        raw_headers = (
+            dict(response.headers.items())
+            if hasattr(response.headers, "items")
+            else dict(response.headers or {})
+        )
+        body = response.content if isinstance(response.content, bytes) else bytes(response.content or b"")
+        normalized = HTTPResponse(
+            url=str(getattr(response, "url", url)),
+            status_code=int(response.status_code),
+            headers=sanitize_headers(raw_headers),
+            content=body,
+            etag=_extract_etag(raw_headers),
+            content_type=_content_type(raw_headers),
+        )
+
+        status = normalized.status_code
+        auth_failure = status == 401
+        self._breaker.record_result(status=status, auth_failure=auth_failure)
+
+        if status == 404:
+            raise NonRetryableError(f"404 Not Found: {url}")
+        if is_retryable_status(status):
+            raise RetryableError(f"retryable status {status} for {url}")
+        return normalized
+
+    def _stream_via_httpx(
+        self,
+        url: str,
+        headers: dict[str, str],
+        params: dict[str, Any] | None,
+        chunk_size: int,
+        timeout: float | None,
+    ) -> StreamedResponse:
+        """Open a streaming httpx response and wrap it as a StreamedResponse."""
+        httpx = _lazy_httpx()
+        request = httpx.Request("GET", url, headers=headers, params=params)
+        response = self._client.send(request, stream=True)
+        status = int(response.status_code)
+        resp_headers = (
+            dict(response.headers.items())
+            if hasattr(response.headers, "items")
+            else dict(response.headers or {})
+        )
+        sanitized = sanitize_headers(resp_headers)
+
+        def _chunks() -> Iterator[bytes]:
+            try:
+                yield from response.iter_bytes(chunk_size)
+            finally:
+                try:
+                    response.close()
+                except Exception:  # noqa: BLE001, S110 - dead stream close is a no-op
+                    pass
+
+        self._breaker.record_result(status=status, auth_failure=(status == 401))
+        return StreamedResponse(status, sanitized, _chunks(), closable=response)
+
+    def _stream_via_curl_cffi(
+        self,
+        url: str,
+        headers: dict[str, str],
+        cookies: dict[str, str],
+        impersonate: str,
+        chunk_size: int,
+        timeout: float | None,
+    ) -> StreamedResponse:
+        """Open a streaming curl_cffi response (TLS impersonation)."""
+        requests = self._impersonate_transport or _lazy_curl_cffi()
+        response = requests.get(
+            url,
+            headers=headers,
+            cookies=cookies or None,
+            impersonate=impersonate,
+            timeout=timeout,
+            stream=True,
+        )
+        status = int(response.status_code)
+        raw_headers = (
+            dict(response.headers.items())
+            if hasattr(response.headers, "items")
+            else dict(response.headers or {})
+        )
+        sanitized = sanitize_headers(raw_headers)
+
+        def _chunks() -> Iterator[bytes]:
+            try:
+                yield from response.iter_content(chunk_size)
+            finally:
+                try:
+                    response.close()
+                except Exception:  # noqa: BLE001, S110 - dead stream close is a no-op
+                    pass
+
+        self._breaker.record_result(status=status, auth_failure=(status == 401))
+        return StreamedResponse(status, sanitized, _chunks(), closable=response)

@@ -57,6 +57,39 @@ def test_sites_must_not_import_urllib_request() -> None:
     assert len(v) == 1 and "urllib.request" in v[0].message
 
 
+def test_sites_may_import_pure_memory_stdlib() -> None:
+    """Pure in-memory stdlib (hashing/encoding/parsing) is explicitly allowed."""
+    src = (
+        "import hashlib\n"
+        "import hmac\n"
+        "import base64\n"
+        "import re\n"
+        "import json\n"
+        "from urllib.parse import urlparse, parse_qs\n"
+    )
+    assert _scan(src, "sites") == []
+
+
+def test_sites_must_not_import_requests() -> None:
+    v = _scan("import requests\n", "sites")
+    assert len(v) == 1 and "requests" in v[0].message
+
+
+def test_sites_must_not_import_curl_cffi() -> None:
+    v = _scan("from curl_cffi import requests\n", "sites")
+    assert len(v) == 1 and "curl_cffi" in v[0].message
+
+
+def test_sites_must_not_import_subprocess() -> None:
+    v = _scan("import subprocess\n", "sites")
+    assert len(v) == 1 and "subprocess" in v[0].message
+
+
+def test_sites_must_not_import_playwright() -> None:
+    v = _scan("import playwright\n", "sites")
+    assert len(v) == 1 and "playwright" in v[0].message
+
+
 def test_worker_isolation_watch_must_not_import_graph() -> None:
     v = _scan(
         "from yggdrasil.runtime.workers.graph import GraphWorker\n",

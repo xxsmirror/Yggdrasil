@@ -115,3 +115,57 @@ def test_undeclared_browser_access_still_raises() -> None:
     ctx = GatedCapabilityContext(declared=["http"])
     with pytest.raises(CapabilityNotDeclaredError):
         _ = ctx.browser
+
+
+# --------------------------------------------------------------------------
+# Slice 6A — Browser <-> HTTP session handoff (export_cookies / set_cookies)
+# --------------------------------------------------------------------------
+
+
+def test_fake_backend_round_trips_cookies() -> None:
+    backend = FakeBrowserBackend()
+    backend.set_cookies({"sid": "abc", "token": "xyz"})
+    assert backend.export_cookies() == {"sid": "abc", "token": "xyz"}
+    # export returns a copy — mutating it must not leak back into the backend.
+    exported = backend.export_cookies()
+    exported["sid"] = "hacked"
+    assert backend.export_cookies() == {"sid": "abc", "token": "xyz"}
+
+
+def test_browser_cookie_handoff_to_http_client_is_sanitized() -> None:
+    """Login via FakeBrowser -> export cookies -> HTTPClient carries them, and
+    the response headers (the only thing that could hit disk) stay redacted."""
+    import httpx
+
+    from yggdrasil.capabilities.http import HTTPClient
+
+    backend = FakeBrowserBackend()
+    backend.set_cookies({"sid": "secret-session", "role": "admin"})
+
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["cookie"] = request.headers.get("Cookie", "")
+        return httpx.Response(
+            200,
+            content=b"welcome",
+            headers={"Content-Type": "text/html", "Set-Cookie": "new=sid"},
+        )
+
+    client = HTTPClient(transport=httpx.MockTransport(handler), retry={"max_attempts": 1})
+    resp = client.get("https://example.test/me", cookies=backend.export_cookies())
+    assert seen["cookie"] == "sid=secret-session; role=admin"
+    assert resp.status_code == 200
+    # The response header (what would ever be logged) is strictly redacted.
+    assert resp.headers["set-cookie"] == "***REDACTED***"
+    client.close()
+
+
+def test_browser_cookie_port_protocol_matches_backend() -> None:
+    """The contracts BrowserCookiePort Protocol is satisfied by the backend."""
+    from yggdrasil.contracts.capabilities import BrowserCookiePort
+
+    backend = FakeBrowserBackend()
+    assert isinstance(backend, BrowserCookiePort)
+    backend.set_cookies({"a": "b"})
+    assert backend.export_cookies() == {"a": "b"}

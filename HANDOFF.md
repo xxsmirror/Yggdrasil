@@ -1,7 +1,16 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Patch v1.0.1 — 根系可靠性加固（不扩新功能，只修已发现的真实并发/边界 Bug 与导出器细节）**
+- Active Stage: **v1.1 前半程（Slice 6A）：防改底座能力补齐（TLS 指纹 / Cookie 传递 / Media 统一流式网络）与插件摩擦松绑** — 已完成，待用户确认 Git 提交。
+- Completed: Stage 1–5 (Core spec, storage, capabilities, runtime workers, heavy capabilities, commercial exporter) — all committed & tagged v1.0.0.
+- Slice 0 (Stage 2): **DONE — committed.**
+- Slice 1 (storage layer): **DONE — committed.**
+- Slice 2 (capabilities + plugin_loader): **DONE — committed.**
+- Slice 3 (runtime workers + CLI + validation targets): **DONE — committed.**
+- Slice 4 (heavy capabilities: browser + media resumable downloads + fault-injection drills): **DONE — committed.**
+- Slice 5 (商业导出槽 CSV/Excel + 独立构建拆包机 `exporter/`（`ygg-export`）+ 脱离母仓黑盒冒烟测试 + 文档收官): **DONE — committed & tagged v1.0.0.**
+- Patch v1.0.1 (根系可靠性加固): **DONE — committed & tagged v1.0.1.**
+- Slice 6A (v1.1 前半程: TLS 指纹 / Cookie 传递 / Media 统一流式网络 + 插件松绑 + AST 清晰化): **DONE — pending user confirmation for Git commit.**
 - Completed: Stage 1–5 (Core spec, storage, capabilities, runtime workers, heavy capabilities, commercial exporter) — all committed & tagged v1.0.0.
 - Slice 0 (Stage 2): **DONE — committed.**
 - Slice 1 (storage layer): **DONE — committed.**
@@ -39,6 +48,28 @@
   - `tests/export/test_exporter.py`: `test_export_respects_custom_entry_action`, `test_export_passes_extra_assets`, `test_export_rejects_invalid_site_id`, `test_export_pyproject_has_reasonable_version_constraints`.
   - `tests/runtime/test_plugin_loader.py`: `test_invalid_site_id_rejected` (path traversal & slashes rejected).
 - Verification (Conda env `Yggdrasil`): `ruff check src tests` → **All checks passed**; `pytest -q` → **all green** (includes AST boundary audit + export black-box smoke tests).
+
+## Slice 6A Completion Record (v1.1 前半程 — 防改底座能力补齐 + 插件松绑)
+- `capabilities/http.py`:
+  - TLS 指纹伪装：`get` / `request` / `stream_get` 新增可选参数 `impersonate: str | None = None`（如 `"chrome"`）。传入时在方法内部**延迟导入** `curl_cffi.requests`（模块顶层零 import），未安装时抛清晰 `RuntimeError`；同样走统一的代理、限速、重试、熔断器与敏感头脱敏。为支持全离线单测，`HTTPClient.__init__` 新增可注入 `impersonate_transport`（mock impersonate caller），测试不连外网。
+  - 统一流式接口：新增 `stream_get(url, headers=..., cookies=..., impersonate=..., chunk_size=...)`，自动复用代理 / Cookie / 限速 / 熔断器，返回 `StreamedResponse`（状态码 + 脱敏响应头 + 分片字节迭代器），供 Media 断点续传复用；`StreamedResponse` 结构性满足 media 的 `RangeDownload` 协议。
+- `capabilities/browser.py` 会话交接（Browser <-> HTTP）：
+  - `BrowserBackend` Protocol、`BrowserPage`、`PlaywrightBrowserBackend`、`FakeBrowserBackend` 与 `BrowserCapability` 门面均新增 `export_cookies() -> dict[str, str]` 与 `set_cookies(cookies: dict[str, str])`；Playwright 真实后端在 `open_page` 时把 Cookie 注入 browser context（best-effort，不阻断导航）。
+  - `contracts/capabilities.py` 新增 `BrowserCookiePort` Protocol 形式化该交接契约（additive）。
+- `MediaWorker` 复用统一网络能力：`__init__` 新增 `sites_dir` / `http_client` / `credentials` / `sleeper`；未显式注入自定义 `RangeTransport`（即 `downloader is None`）时，经 `plugin_loader` 加载该站点配置并复用其门控后的代理、认证凭证与 `HTTPClient.stream_get`（`_StreamGetTransport` 桥接），零破坏性回归（既有注入 mock `RangeTransport` 的测试不受影响）。
+- 插件松绑与 AST 清晰化：
+  - `runtime/plugin_loader.py`：`mode: full` 时 `parser.py` 变为可选（无则 `parser=None` 正常加载），`lite` 仍强制要求 `parser.py`。
+  - `exporter/planner.py`：media worker 导出补齐 `downloader.py` + `binary.py`（修复此前 media 包 `__init__` 导入却未随包导出的隐患）；导出无 `parser.py` 的 `full` 插件正常运行。
+  - `docs/rules/10-architecture.md` + `tests/architecture/`：明确放行纯内存计算标准库（`hashlib` / `hmac` / `base64` / `re` / `json` / `urllib.parse` 等），拦截网络/数据库/子进程 IO（`httpx` / `curl_cffi` / `requests` / `urllib.request` / `playwright` / `sqlite3` / `subprocess` 等），并补充对应 AST 放行与拦截测试。
+- Tests added:
+  - `tests/capabilities/test_http.py` — impersonate 经 mock transport 路由、缺失 curl_cffi 抛清晰 RuntimeError、impersonate 响应头仍脱敏、`stream_get`（httpx + impersonate）返回脱敏分片信封。
+  - `tests/capabilities/test_browser.py` — FakeBrowser Cookie 往返、Browser→HTTP 交接后请求 Cookie 头存在而响应头严格脱敏、`BrowserCookiePort` Protocol 匹配。
+  - `tests/runtime/test_media_worker.py` — 无注入 transport 时 MediaWorker 复用 `HTTPClient.stream_get` 完成下载。
+  - `tests/runtime/test_plugin_loader.py` — full 无 parser.py 正常加载（parser=None）、lite 缺 parser.py 仍报错。
+  - `tests/export/test_exporter.py` — 无 parser.py 的 full 插件导出干净、media worker 导出含 helper 模块、media 包在干净子进程导入通过。
+  - `tests/architecture/test_import_boundaries.py` — 纯内存 stdlib 放行 + requests/curl_cffi/subprocess/playwright 拦截。
+- Verification (Conda env `Yggdrasil`): `ruff check src tests` → **All checks passed**; `pytest -q` → **178 passed in ~11.5s** (含 `tests/architecture/` AST 边界审计与 `tests/export/` 黑盒冒烟)。
+- Scope respected: 未编写 Scheduler、未新增 `ygg site new`、未写 `PLUGIN_API.md`；未破坏既有 AST 架构红线；`contracts/` 仅 additive 扩展；`storage/`、`workers/watch`、`workers/graph` 源码未改。
 
 ## Slice 5 Completion Record
 - `src/yggdrasil/storage/sinks/csv_sink.py` — `CsvSink`（纯 stdlib `csv`）：将 `Record` 列表展平写入 CSV，强制 `encoding="utf-8-sig"`（Windows Excel 双击中文不乱码），自动收集字段表头并保留核心元信息列（`entity_key`、`extracted_at` 等）。

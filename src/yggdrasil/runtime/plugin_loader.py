@@ -97,7 +97,17 @@ def load_plugin(
     _validate_site_id(site_id)
     manifest = load_manifest(sites_dir, site_id)
     base = Path(sites_dir) / site_id
-    parser = _load_module(base / PARSER_NAME, site_id, f"_site_{site_id}_parser")
+
+    # parser.py is required for `lite` sites; for `full` sites it is optional
+    # (the connector is the entry point), so a full plugin no longer needs a
+    # throwaway empty parser shell.
+    parser: Any | None = None
+    if (base / PARSER_NAME).is_file():
+        parser = _load_module(base / PARSER_NAME, site_id, f"_site_{site_id}_parser")
+    elif manifest.mode != "full":
+        raise SitePluginError(
+            f"parser.py is required for lite site {site_id!r} but was not found"
+        )
 
     need_connector = manifest.mode == "full" if require_connector is None else require_connector
     connector: Any | None = None

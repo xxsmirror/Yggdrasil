@@ -39,6 +39,7 @@ Yggdrasil enforces strict unidirectional dependencies. Violations are enforced a
    - Allowed: stdlib, `pydantic`, `yggdrasil.contracts`, and sibling modules inside the same `<site_id>` folder.
    - STRICTLY FORBIDDEN: importing `httpx`, `curl_cffi`, `requests`, `aiohttp`, `urllib.request`, `playwright`, `selenium`, `sqlite3`, `subprocess`, `yggdrasil.capabilities`, `yggdrasil.storage`, `yggdrasil.runtime`, `yggdrasil.exporter`, or any other site under `sites/`.
    - All network, browser, proxy, or external binary access MUST go through the runtime-injected `CapabilityContext` (`ctx`).
+   - **Pure in-memory stdlib is explicitly ALLOWED** for parsing/hashing/encoding only — e.g. `hashlib`, `hmac`, `base64`, `re`, `json`, `urllib.parse`, `datetime`, `collections`, `math`. What is forbidden is any *I/O*: live network (`httpx`/`curl_cffi`/`requests`/`aiohttp`/`urllib.request`), browser automation (`playwright`/`selenium`), embedded databases (`sqlite3`), or subprocesses (`subprocess`). `urllib.parse` (URL parsing) is fine; `urllib.request` (network) is not.
 
 ## Scheduling & Event Invariant
 - ONLY `Task` drives execution.

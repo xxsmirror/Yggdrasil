@@ -27,6 +27,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from yggdrasil.contracts.event import Event
@@ -51,6 +52,25 @@ DEFAULT_MEDIA_SCHEMA = "media.file"
 DEFAULT_MEDIA_VERSION = "1.0"
 
 
+class _StreamGetTransport:
+    """A :class:`RangeTransport` backed by :meth:`HTTPClient.stream_get`.
+
+    Bridges the media downloader's ranged-chunk protocol onto the unified
+    HTTP capability stack so a media worker with no injected transport reuses
+    the site's gated proxy, credentials, rate limiter and circuit breaker.
+    """
+
+    def __init__(self, client: Any) -> None:
+        self._client = client
+
+    def fetch(self, url: str, *, headers: dict[str, str], timeout: float) -> Any:
+        """Fetch ``url`` and return a :class:`StreamedResponse` (RangeDownload)."""
+        merged = dict(headers)
+        return self._client.stream_get(
+            url, headers=merged, chunk_size=64 * 1024, timeout=timeout
+        )
+
+
 class MediaWorker:
     """Downloads media payloads for ``worker_type="media"`` tasks."""
 
@@ -67,14 +87,25 @@ class MediaWorker:
         lease_ttl_seconds: int = 60,
         lease_renew_seconds: int = 60,
         clock: Callable[[], datetime] | None = None,
+        sites_dir: str | Path | None = None,
+        http_client: Any | None = None,
+        credentials: Any | None = None,
+        sleeper: Any | None = None,
     ) -> None:
         self._task_store = task_store
         self._artifact_store = artifact_store
         self._record_store = record_store
         self._event_store = event_store
-        if downloader is None:
-            downloader = ResumableDownloader(artifact_store)
+        # When no downloader (and thus no custom RangeTransport) is injected,
+        # the worker lazily builds one that reuses the site's gated HTTPClient
+        # (proxy + credentials + rate-limit + breaker) via HTTPClient.stream_get.
         self._downloader = downloader
+        self._owns_downloader = downloader is None
+        self._sites_dir = Path(sites_dir) if sites_dir is not None else None
+        self._http_client = http_client
+        self._credentials = credentials
+        self._sleeper = sleeper
+        self._clients: dict[str, Any] = {}
         self._binary_runner = binary_runner
         self._lease_owner = lease_owner or f"media-{new_id()}"
         self._lease_ttl = lease_ttl_seconds
@@ -122,6 +153,41 @@ class MediaWorker:
 
         return _renew
 
+    def _http_client_for(self, site_id: str) -> Any:
+        """Resolve a gated HTTPClient for ``site_id`` (cached per site)."""
+        if site_id in self._clients:
+            return self._clients[site_id]
+        if self._http_client is not None:
+            self._clients[site_id] = self._http_client
+            return self._http_client
+        if self._sites_dir is None:
+            raise DownloadError(
+                f"media worker has no sites_dir/http_client to load site {site_id!r}"
+            )
+        # Lazy imports keep the media module boundary-clean and avoid pulling
+        # the capabilities stack until a site actually needs it.
+        from yggdrasil.runtime.plugin_loader import build_capability_context, load_manifest
+
+        manifest = load_manifest(self._sites_dir, site_id)
+        ctx = build_capability_context(
+            manifest,
+            credentials=self._credentials,
+            clock=self._clock,
+            sleeper=self._sleeper,
+        )
+        client = ctx.http()
+        self._clients[site_id] = client
+        return client
+
+    def _ensure_downloader(self, task: Task) -> ResumableDownloader:
+        """Build the default downloader on first use, reusing the HTTP stack."""
+        if self._downloader is not None:
+            return self._downloader
+        client = self._http_client_for(task.site_id)
+        transport = _StreamGetTransport(client)
+        self._downloader = ResumableDownloader(self._artifact_store, transport=transport)
+        return self._downloader
+
     def _process(self, task: Task, now: datetime) -> None:
         """Execute one claimed media task end-to-end."""
         params = task.params or {}
@@ -135,7 +201,8 @@ class MediaWorker:
         schema_id = str(params.get("schema_id") or DEFAULT_MEDIA_SCHEMA)
         schema_version = str(params.get("schema_version") or DEFAULT_MEDIA_VERSION)
 
-        artifact = self._downloader.download(
+        downloader = self._ensure_downloader(task)
+        artifact = downloader.download(
             url=url,
             site_id=task.site_id,
             task_id=task.task_id,
