@@ -1,0 +1,92 @@
+"""Site plugin manifest and pure result envelopes."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from yggdrasil.contracts.artifact import Artifact
+from yggdrasil.contracts.event import Event
+from yggdrasil.contracts.record import Record
+
+
+class RateLimit(BaseModel):
+    """Site-level rate limiting configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    requests_per_minute: int = Field(gt=0)
+    max_concurrency: int = Field(gt=0)
+
+
+class ExportConfig(BaseModel):
+    """Exporter entry-point and default sink configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    entry_worker: str
+    entry_action: str
+    default_sink: str
+    extra_assets: list[str] = Field(default_factory=list)
+
+
+class SiteManifest(BaseModel):
+    """Validates ``sites/<site_id>/manifest.yaml``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    site_id: str
+    name: str
+    version: str
+    mode: Literal["lite", "full"]
+    workers: list[str] = Field(min_length=1)
+    capabilities: list[str] = Field(default_factory=list)
+    external_bins: list[str] = Field(default_factory=list)
+    rate_limit: RateLimit
+    default_sinks: list[str] = Field(default_factory=list)
+    export: ExportConfig
+
+    @field_validator("capabilities")
+    @classmethod
+    def _unique_capabilities(cls, v: list[str]) -> list[str]:
+        if len(set(v)) != len(v):
+            raise ValueError("capabilities must be unique")
+        return v
+
+
+class TaskSpec(BaseModel):
+    """Lightweight task creation spec converted into a full Task by the worker."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    site_id: str
+    worker_type: str
+    action: str
+    target_url: str | None = None
+    params: dict[str, Any] = Field(default_factory=dict)
+    idempotency_key: str
+    priority: int = Field(default=50, ge=0, le=100)
+    parent_task_id: str | None = None
+
+
+class EventSpec(BaseModel):
+    """Lightweight event creation spec."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    event_type: str
+    severity: str = "info"
+    message: str
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class PluginResult(BaseModel):
+    """Pure return envelope from plugins (no side effects)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    artifacts: list[Artifact] = Field(default_factory=list)
+    records: list[Record] = Field(default_factory=list)
+    next_tasks: list[TaskSpec] = Field(default_factory=list)
+    events: list[EventSpec] = Field(default_factory=list)

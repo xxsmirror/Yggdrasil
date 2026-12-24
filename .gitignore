@@ -1,0 +1,34 @@
+# 环境
+.venv/
+venv/
+env/
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 日志与临时
+*.log
+logs/
+tmp/
+temp/
+*.tmp
+*.swp
+
+# 编辑器/系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 构建产物
+build/
+dist/
+*.egg

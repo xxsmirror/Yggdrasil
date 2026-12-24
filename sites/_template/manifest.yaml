@@ -1,0 +1,19 @@
+site_id: _template
+name: Template Site
+version: "1.0"
+mode: lite
+workers:
+  - watch
+capabilities:
+  - http
+external_bins: []
+rate_limit:
+  requests_per_minute: 30
+  max_concurrency: 2
+default_sinks:
+  - json
+export:
+  entry_worker: watch
+  entry_action: poll
+  default_sink: json
+  extra_assets: []
