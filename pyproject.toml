@@ -25,6 +25,7 @@ dev = ["pytest>=8.0", "ruff>=0.4"]
 
 [project.scripts]
 ygg = "yggdrasil.runtime.cli:app"
+ygg-export = "yggdrasil.exporter.cli:app"
 
 [tool.setuptools.package-dir]
 "" = "src"

@@ -14,6 +14,8 @@ from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
 from yggdrasil.contracts.record import Record
+from yggdrasil.storage.sinks.csv_sink import CsvSink
+from yggdrasil.storage.sinks.excel import ExcelSink
 from yggdrasil.storage.sinks.jsonl import JsonlSink
 from yggdrasil.storage.sinks.markdown import MarkdownSink
 
@@ -25,4 +27,4 @@ class Sink(Protocol):
     def write(self, records: Sequence[Record]) -> None: ...
 
 
-__all__ = ["JsonlSink", "MarkdownSink", "Sink"]
+__all__ = ["CsvSink", "ExcelSink", "JsonlSink", "MarkdownSink", "Sink"]

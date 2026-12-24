@@ -8,6 +8,21 @@
 - Slice 2 (capabilities + plugin_loader): **DONE — pending user confirmation for Git commit.**
 - Slice 3 (runtime workers + CLI + validation targets): **DONE — pending user confirmation for Git commit.**
 - Slice 4 (heavy capabilities: browser + media resumable downloads + fault-injection drills): **DONE — pending user confirmation for Git commit.**
+- Slice 5 (商业导出槽 CSV/Excel + 独立构建拆包机 `exporter/`（`ygg-export`）+ 脱离母仓黑盒冒烟测试 + 文档收官): **DONE — pending user confirmation for Git commit & tag (v1.0.0).**
+
+## Slice 5 Completion Record
+- `src/yggdrasil/storage/sinks/csv_sink.py` — `CsvSink`（纯 stdlib `csv`）：将 `Record` 列表展平写入 CSV，强制 `encoding="utf-8-sig"`（Windows Excel 双击中文不乱码），自动收集字段表头并保留核心元信息列（`entity_key`、`extracted_at` 等）。
+- `src/yggdrasil/storage/sinks/excel.py` — `ExcelSink`：`openpyxl` 仅在 `write()` 内延迟 import（未装 `[excel]` 组抛清晰 `RuntimeError`，不破坏无 Excel 环境导入）；首行加粗表头、冻结首行、自适应列宽。
+- `src/yggdrasil/storage/sinks/__init__.py` — 导出 `CsvSink` / `ExcelSink`，`Sink` Protocol 扩展。
+- `src/yggdrasil/exporter/planner.py` — 依赖解析与裁剪规划器：读取校验 `manifest.yaml`，结合 `export` 配置与 `--sink`/`--worker` 覆盖，精确计算最小文件拷贝清单 + 最小三方依赖清单（永远含 `contracts/` 与最小核心存储；仅含 `manifest.capabilities` 声明的能力模块；仅含目标所用那 1 个 Worker + `_dispatch.py` + `plugin_loader.py`；仅含选定 Sink 文件；仅含目标站点目录）。硬黑名单彻底屏蔽 `.env`/`.env.*`/`.git`/`tests/`/`__pycache__/`/`*.pyc`/`*.db`/`*.sqlite*`/`*.cookies`/`cookies.json`/`logs/`/`.ygg_data/`。
+- `src/yggdrasil/exporter/builder.py` + `_main_template.py` — 独立项目生成器：精简 `pyproject.toml`（仅最小依赖）、单文件 `main.py`（`--url`/`--out`/`--data-dir`/`--dry-run`/`--mock-file`，运行指定站点插件并经选定 Sink 输出 CSV/Excel/Markdown/JSONL）、精简 `.env.example`、自动交付说明 `README.md`（仅当声明 `browser`/`external_bins` 时附环境准备提示）、审计清单 `export_manifest.json`。同时重写裁剪后的 `runtime/workers/__init__.py`、`storage/sinks/__init__.py`，并把 `plugin_loader.py` 的 `browser` 改为延迟 import（保证未声明 `browser` 的裁剪包也能干净导入）。
+- `src/yggdrasil/exporter/cli.py` + `__main__.py` — `ygg-export <site_id> --out <dir> [--sink csv|excel|markdown|jsonl] [--worker watch|graph|media] [--overwrite] [--plan-only]`，亦支持 `python -m yggdrasil.exporter`。
+- `pyproject.toml` — 新增 CLI 入口 `ygg-export = "yggdrasil.exporter.cli:app"`；`openpyxl`/`playwright`/`yt-dlp` 仍只在可选依赖组，绝不进核心依赖。
+- `tests/storage/test_sinks.py` — 补齐 CSV（BOM + 表头自动收集 + 元信息列）与 Excel（加粗/冻结/可重开）测试。
+- `tests/export/test_exporter.py` — 全离线黑盒：`target_static_html --sink csv` 与 `target_paginated_api --sink excel` 裁剪精准度断言（无 `browser.py`、无未用 Worker、无其他站点、无 `tests/`、无多余三方依赖）；`.env`/`cookies.json`/`leak.sqlite` 安全防泄露断言；真·脱离母仓 `subprocess` 黑盒运行（干净环境 `sys.path` 仅指向导出包 `src/`，断言 `yggdrasil.__file__` 位于导出目录内，`main.py --help` + 挂载离线 MockTransport 跑通完整采集并产出可读 `.csv` 与 `.xlsx`）。
+- `README.md` — 中文快速上手指南（环境激活、`ygg` 日常用法、新建站点插件、`ygg-export` 商业拆包交付、全量测试）。
+- Verification (Conda env `Yggdrasil`): `pip install -e ".[http,excel,dev]"` OK; `ruff check src tests` → **All checks passed**; `ygg --help` → prints `enqueue`/`run`/`status`/`site`; `ygg-export --help` → prints `site_id`/`--out`/`--sink`/`--worker`/`--plan-only`; `pytest -q` → **150 passed in ~8s** (含 `tests/architecture/` AST 审计与 `tests/export/` 黑盒冒烟)。
+- Scope respected: 未改 `contracts/`、`capabilities/`、`runtime/` 源码与既有 `sites/`（`runtime/plugin_loader.py` 仅在导出包副本内被重写，母仓不动）；`openpyxl`/`playwright`/`yt-dlp` 绝不进核心依赖。
 
 ## Slice 4 Completion Record
 - `src/yggdrasil/capabilities/browser.py` — dynamic browser capability, zero playwright at import time:
@@ -208,7 +223,7 @@
 - **Slice 2**: `capabilities/` layer — `http` (`httpx` + proxy + retry + rate_limit + circuit breaker), `CapabilityContext` gated proxy, and `plugin_loader`.
 - **Slice 3**: `runtime/` — Minimal CLI (`ygg`), `Graph` & `Watch` workers, validated with Target A (static HTML) and Target B (paginated JSON API).
 - **Slice 4**: Heavy capabilities (`browser` via Playwright, `media` worker + resumable download), validated with Target C (dynamic page) and Target D (large file + cross-worker dispatch) + fault-injection suite.
-- **Slice 5**: `exporter/` commercial packager + Excel/CSV sinks + clean-environment export smoke test.
+- **Slice 5**: `exporter/` commercial packager + Excel/CSV sinks + clean-environment export smoke test. ✅ DONE
 
 ## Active Slice Scope (Next: Slice 5)
 - Slice 4 (now complete) touched: `src/yggdrasil/capabilities/browser.py`, `src/yggdrasil/runtime/plugin_loader.py`,

@@ -1,34 +1,100 @@
 # Yggdrasil
 
-Local-first, modular personal web data acquisition infrastructure.
+本地优先、模块化的个人网页数据采集基础设施。
 
-One monorepo, shared capabilities, zero duplicated boilerplate across sites.
-Any site plugin can be exported by the `exporter` into a minimal, standalone,
-client-ready Python package.
+一个 monorepo，共享底层能力，站点之间零重复样板代码。任意站点插件都可由
+`exporter` 拆包成最小、可独立运行、可交付客户的 Python 包。
 
-## Layout
+## 目录结构
 
 ```
 src/yggdrasil/
-  contracts/    # Pydantic models, Protocols, domain errors (leaf layer)
-  capabilities/ # Shared tools: http, browser, proxy, rate_limit, retry, auth
-  storage/      # Persistence: task_store, artifact_store, record_store, sinks
-  runtime/      # Execution: cli, plugin_loader, workers (watch, graph, media)
-  exporter/     # Build-time packager for standalone commercial delivery
-sites/          # Site plugins (one website = one subdirectory)
+  contracts/    # Pydantic 模型、Protocol、领域错误（叶子层）
+  capabilities/ # 共享工具：http、browser、proxy、rate_limit、retry、auth
+  storage/      # 持久化：task_store、artifact_store、record_store、sinks
+  runtime/      # 执行：cli、plugin_loader、workers（watch、graph、media）
+  exporter/     # 构建期拆包机，生成独立商业交付包
+sites/          # 站点插件（一个网站 = 一个子目录）
 ```
 
-## CLI
+## 快速上手
+
+### 1. 激活环境并安装
 
 ```powershell
-ygg --help
+conda activate Yggdrasil
+pip install -e ".[http,excel,dev]"
 ```
 
-## Development
+- `[http]`：真实网络采集（httpx）
+- `[excel]`：Excel 导出（openpyxl）
+- `[dev]`：pytest + ruff
+
+### 2. 日常大一统用法（`ygg`）
 
 ```powershell
-pip install -e ".[dev]"
+ygg site list                              # 列出所有合法站点插件
+ygg enqueue <site_id> --worker graph --action fetch_page --url https://example.test/start
+ygg run --worker graph --max-tasks 50      # 跑一个 worker（watch | graph | media）
+ygg status                                 # 查看任务统计、记录数、最近事件
+```
+
+全局选项：`--data-dir`（env `YGG_DATA_DIR`，默认 `./.ygg_data`）、`--sites-dir`（默认 `./sites`）。
+
+### 3. 新建一个站点插件
+
+在 `sites/<site_id>/` 下创建：
+
+- `manifest.yaml`：声明 `site_id`、`mode`（lite/full）、`workers`、`capabilities`、
+  `rate_limit`、`export`（入口 worker/action/sink）等。
+- `parser.py`：lite 模式解析已采集的 artifact（`parse(artifact, raw_bytes) -> PluginResult`）。
+- `connector.py`（full 模式）：通过注入的 `ctx` 自行采集（`run(task, ctx) -> PluginResult`）。
+
+所有网络 / 浏览器 / 代理访问都必须走运行时注入的 `CapabilityContext`（`ctx`），
+严禁在站点里直接 import `httpx` / `sqlite3` / `subprocess` 等（AST 审计会拦截）。
+
+### 4. 商业拆包交付（`ygg-export`）
+
+把任意站点插件拆成最小、可独立安装运行的交付包：
+
+```powershell
+# 预览裁剪清单（不落盘）
+ygg-export target_static_html --out ./deliver/static --sink csv --plan-only
+
+# 真正生成独立交付包
+ygg-export target_paginated_api --out ./deliver/api --sink excel --overwrite
+```
+
+生成的交付包包含精简 `pyproject.toml`、单文件 `main.py`、`.env.example`、
+交付说明 `README.md` 与审计清单 `export_manifest.json`，并只拷贝该站点所需的
+最小核心模块（绝不夹带未声明的 capability、未用到的 worker、其他站点或敏感数据）。
+
+交付包内运行（完全离线可用 `--mock-file`）：
+
+```powershell
+cd ./deliver/static
+pip install .
+python main.py --url https://example.test/start --out result.csv --sink csv
+```
+
+### 5. 运行全量测试
+
+```powershell
+ruff check src tests
 pytest -q
 ```
 
-See `docs/spec.md` and `docs/rules/` for the full specification.
+测试全离线：`httpx.MockTransport` 提供 fixtures、`tmp_path` 存放 SQLite、
+显式 UTC `now` 控制时间，零真实网络、零 `time.sleep()`。`tests/architecture/`
+是纯 stdlib AST 导入边界审计，`tests/export/` 是脱离母仓的黑盒冒烟测试。
+
+## 设计约束
+
+- 严格单向依赖：`contracts` ← `capabilities` ← `storage` ← `runtime` ← `sites`；
+  `exporter` 是构建期工具，任何运行时层都不得 import 它。
+- `runtime/` 严禁 import `exporter/`，因此拆包命令独立为 `ygg-export` 与
+  `python -m yggdrasil.exporter`。
+- 运行时数据（SQLite、artifact、cookies、日志）绝不进入源码包或交付包。
+
+详见 `docs/spec.md` 与 `docs/rules/`。
+
