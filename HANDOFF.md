@@ -5,6 +5,52 @@
 - Completed: Stage 1 (Core spec, modular rules, hand-calculated baselines finalized).
 - Slice 0 (Stage 2): **DONE — pending user confirmation for first atomic Git commit.**
 - Slice 1 (storage layer): **DONE — pending user confirmation for Git commit.**
+- Slice 2 (capabilities + plugin_loader): **DONE — pending user confirmation for Git commit.**
+
+## Slice 2 Completion Record
+- `src/yggdrasil/capabilities/proxy.py` — proxy read ONLY from `YGG_HTTP_PROXY`/`YGG_HTTPS_PROXY`
+  env vars or explicit config (never hardcoded); `sanitize_headers()` redacts
+  `Authorization`/`Cookie`/`Set-Cookie`/`Proxy-Authorization`/`x-api-key`/etc.
+  before any headers hit disk (40-security.md).
+- `src/yggdrasil/capabilities/rate_limit.py` — site-isolated token-bucket
+  (`requests_per_minute`) + counting-semaphore concurrency (`max_concurrency`).
+  Injectable `clock` + `sleeper`; tests run with zero real `time.sleep()`.
+- `src/yggdrasil/capabilities/retry.py` — exponential backoff (`base*2**(n-1)`,
+  capped, deterministic `jitter=0.0`), retryable (429/5xx, transport) vs
+  non-retryable (404) classification; `CircuitBreaker` trips after N consecutive
+  403/429/401 (auth) → `open` (fast-fail) → cooldown → single `half-open` probe
+  → close/reopen.
+- `src/yggdrasil/capabilities/http.py` — `httpx` wrapped lazily (loads without the
+  `[http]` group; never imports playwright/browser/storage). Chains proxy +
+  rate_limit + retry + breaker; accepts an injectable `httpx.BaseTransport`
+  (tests mount `httpx.MockTransport`, fully offline). Returns normalized
+  `HTTPResponse` (`url`, `status_code`, sanitized `headers`, `content`, `etag`,
+  `content_type`).
+- `src/yggdrasil/capabilities/auth.py` — `CredentialProvider` reads ONLY from
+  env vars or an injected mapping / file path; no secrets written to source.
+- `src/yggdrasil/runtime/plugin_loader.py` — loads `manifest.yaml` → `SiteManifest`
+  by `site_id` from a given `sites_dir`; dynamically loads `parser.py` (always)
+  and `connector.py` (`mode: full`) via `importlib` (NO static `sites.*` import).
+  `build_capability_context` wires real capability instances + an injected
+  `artifact_writer` callback (dependency inversion) into a gated context;
+  undeclared capabilities still raise `CapabilityNotDeclaredError`.
+- `contracts/capabilities.py` — **minor additive extension**: `GatedCapabilityContext`
+  now accepts an optional `providers` map (name → factory) so the runtime can inject
+  real instances while still gating undeclared access. Fully backward-compatible;
+  existing placeholder behaviour and all prior tests unchanged. (Reported per
+  instruction; no other contracts touched.)
+- `tests/capabilities/` (proxy, rate_limit, retry, http, auth) + `tests/runtime/test_plugin_loader.py`
+  — all offline & deterministic (`tmp_path` + `httpx.MockTransport` + injected
+  clock/sleeper; zero real network, zero real `time.sleep()`). Covers proxy config
+  + header redaction, exact token-bucket cadence, backoff & 403/429 breaker trips,
+  full HTTP chain, credential injection, legal lite/full loading, missing-file
+  errors, and capability gating allow/deny.
+- Verification (Conda env `Yggdrasil`): `pip install -e ".[http,dev]"` OK;
+  `ruff check src tests` → **All checks passed**; `pytest -q` → **100 passed in ~1.8s**
+  (includes `tests/architecture/` AST boundary linter + `tests/contracts/`).
+- Scope respected: no workers/watch|graph|media, no full CLI commands, no Playwright
+  browser capability, no exporter/. storage/ and sites/_template/ untouched except
+  reading; contracts/ extended only additively as reported above.
 
 ## Slice 1 Completion Record
 - `src/yggdrasil/storage/task_store.py` — `TaskStore` (SQLite WAL):
@@ -58,9 +104,13 @@
 - **Slice 4**: Heavy capabilities (`browser` via Playwright, `media` worker + resumable download), validated with Target C (dynamic page) and Target D (large file + cross-worker dispatch) + fault-injection suite.
 - **Slice 5**: `exporter/` commercial packager + Excel/CSV sinks + clean-environment export smoke test.
 
-## Active Slice Scope (Next: Slice 1)
-- Allowed paths (Slice 1): `src/yggdrasil/storage/**`, `tests/storage/**`, `HANDOFF.md`.
-- Forbidden in Slice 1: Do NOT touch `contracts/` interfaces, `capabilities/`, `runtime/`, or `exporter/`.
+## Active Slice Scope (Next: Slice 3)
+- Allowed paths (Slice 2, now complete): `src/yggdrasil/capabilities/**`,
+  `src/yggdrasil/runtime/plugin_loader.py`, `runtime/__init__.py` exports,
+  `tests/capabilities/**`, `tests/runtime/test_plugin_loader.py`, `HANDOFF.md`.
+- Forbidden in Slice 2: workers/watch|graph|media, full CLI commands, Playwright
+  browser capability, exporter/. storage/, sites/_template/ untouched;
+  contracts/ extended only additively (reported).
 
 ## Acceptance Criteria for Slice 0
 1. `pip install -e ".[dev]"` succeeds inside Conda env `Yggdrasil`. ✅

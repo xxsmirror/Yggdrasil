@@ -8,6 +8,7 @@ capability NOT listed in ``manifest.yaml`` MUST raise
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import Any, Protocol, runtime_checkable
 
 from yggdrasil.contracts.errors import CapabilityNotDeclaredError
@@ -55,10 +56,23 @@ class GatedCapabilityContext:
 
     Accessing a capability that is not declared in the site manifest raises
     :class:`~yggdrasil.contracts.errors.CapabilityNotDeclaredError`.
+
+    An optional ``providers`` mapping (name -> factory/callable) may inject
+    *real* capability instances for declared capabilities; when a provider is
+    absent the placeholder :class:`CapabilityHandle` is returned. This keeps
+    the contracts layer decoupled from concrete capability implementations
+    while allowing the runtime layer to wire real tools in (dependency
+    inversion).
     """
 
-    def __init__(self, declared: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        declared: list[str] | None = None,
+        *,
+        providers: Mapping[str, Any] | None = None,
+    ) -> None:
         self._declared: frozenset[str] = frozenset(declared or [])
+        self._providers: Mapping[str, Any] = dict(providers or {})
 
     def __getattr__(self, name: str) -> Any:
         if name in CAPABILITY_NAMES:
@@ -66,5 +80,9 @@ class GatedCapabilityContext:
                 raise CapabilityNotDeclaredError(
                     f"Capability {name!r} is not declared in manifest.yaml"
                 )
+            provider = self._providers.get(name)
+            if provider is not None:
+                return provider()
             return CapabilityHandle(name)
         raise AttributeError(f"Unknown capability: {name!r}")
+

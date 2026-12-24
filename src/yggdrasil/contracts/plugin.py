@@ -7,7 +7,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from yggdrasil.contracts.artifact import Artifact
-from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.record import Record
 
 
