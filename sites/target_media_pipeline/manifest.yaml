@@ -1,0 +1,22 @@
+site_id: target_media_pipeline
+name: Media Pipeline Site
+version: "1.0"
+mode: full
+workers:
+  - graph
+  - media
+capabilities:
+  - http
+  - rate_limit
+  - retry
+external_bins: []
+rate_limit:
+  requests_per_minute: 1000
+  max_concurrency: 10
+default_sinks:
+  - json
+export:
+  entry_worker: graph
+  entry_action: fetch_detail
+  default_sink: json
+  extra_assets: []

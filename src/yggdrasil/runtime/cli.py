@@ -3,7 +3,7 @@
 Subcommands:
 * ``ygg site list``      — scan ``--sites-dir`` and list valid site plugins.
 * ``ygg enqueue ...``    — enqueue a work order into the task ledger.
-* ``ygg run ...``        — run a worker (watch|graph) consuming tasks.
+* ``ygg run ...``        — run a worker (watch|graph|media) consuming tasks.
 * ``ygg status``         — show task stats, record count, and recent events.
 
 Global options ``--data-dir`` (env ``YGG_DATA_DIR``, fallback ``./.ygg_data``) and
@@ -22,6 +22,7 @@ import typer
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import load_manifest
 from yggdrasil.runtime.workers.graph import GraphWorker
+from yggdrasil.runtime.workers.media import MediaWorker
 from yggdrasil.runtime.workers.watch import WatchWorker
 from yggdrasil.storage.artifact_store import ArtifactStore
 from yggdrasil.storage.record_store import EventStore, RecordStore
@@ -139,12 +140,12 @@ def enqueue(
 
 @app.command()
 def run(
-    worker: str = typer.Option(..., "--worker", help="watch | graph"),
+    worker: str = typer.Option(..., "--worker", help="watch | graph | media"),
     once: bool = typer.Option(False, "--once", help="Process a single task then exit."),
     max_tasks: int = typer.Option(1000, "--max-tasks", min=1, help="Stop after N tasks."),
 ) -> None:
     """Run a worker consuming tasks from the ledger."""
-    if worker not in ("watch", "graph"):
+    if worker not in ("watch", "graph", "media"):
         typer.echo(f"unsupported worker for CLI run: {worker}")
         raise typer.Exit(code=1)
     stores = {
@@ -161,6 +162,13 @@ def run(
                 record_store=stores["record"],
                 event_store=stores["event"],
                 sites_dir=_state["sites_dir"],
+            )
+        elif worker == "media":
+            w = MediaWorker(
+                task_store=stores["task"],
+                artifact_store=stores["artifact"],
+                record_store=stores["record"],
+                event_store=stores["event"],
             )
         else:
             w = WatchWorker(

@@ -1,0 +1,21 @@
+site_id: target_dynamic_browser
+name: Dynamic Browser Knowledge Site
+version: "1.0"
+mode: full
+workers:
+  - graph
+capabilities:
+  - browser
+  - rate_limit
+  - retry
+external_bins: []
+rate_limit:
+  requests_per_minute: 30
+  max_concurrency: 2
+default_sinks:
+  - json
+export:
+  entry_worker: graph
+  entry_action: render_page
+  default_sink: json
+  extra_assets: []

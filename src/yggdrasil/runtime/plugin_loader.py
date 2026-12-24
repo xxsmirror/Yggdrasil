@@ -90,15 +90,20 @@ def build_capability_context(
     credentials: Any | None = None,
     clock: Any | None = None,
     sleeper: Any | None = None,
+    browser_backend: Any | None = None,
+    browser_proxy: str | None = None,
 ) -> GatedCapabilityContext:
     """Assemble real capability instances into a gated context for ``manifest``.
 
     Only capabilities declared in ``manifest.capabilities`` are wired; any
     other capability access still raises :class:`CapabilityNotDeclaredError`.
     ``artifact_writer`` is injected as a callback (dependency inversion) so the
-    capabilities layer never imports storage.
+    capabilities layer never imports storage. ``browser_backend`` lets tests
+    inject a fake browser (no Chromium); when omitted the real Playwright
+    backend is used but ``playwright`` is only imported on first use.
     """
     from yggdrasil.capabilities.auth import CredentialProvider
+    from yggdrasil.capabilities.browser import BrowserCapability
     from yggdrasil.capabilities.http import HTTPClient
     from yggdrasil.capabilities.proxy import sanitize_headers
     from yggdrasil.capabilities.rate_limit import RateLimiter
@@ -115,6 +120,14 @@ def build_capability_context(
             sleeper=sleeper,
         )
         providers["http"] = lambda: client
+
+    if "browser" in manifest.capabilities:
+        if browser_backend is not None:
+            capability = BrowserCapability(backend=browser_backend, proxy=browser_proxy)
+            providers["browser"] = lambda: capability
+        else:
+            capability = BrowserCapability(proxy=browser_proxy)
+            providers["browser"] = lambda: capability
 
     if "proxy" in manifest.capabilities:
         providers["proxy"] = sanitize_headers
@@ -155,6 +168,8 @@ def load_and_assemble(
     credentials: Any | None = None,
     clock: Any | None = None,
     sleeper: Any | None = None,
+    browser_backend: Any | None = None,
+    browser_proxy: str | None = None,
 ) -> tuple[SiteManifest, dict[str, Any], GatedCapabilityContext]:
     """Convenience: load the plugin and build its gated capability context."""
     plugin = load_plugin(sites_dir, site_id)
@@ -165,5 +180,7 @@ def load_and_assemble(
         credentials=credentials,
         clock=clock,
         sleeper=sleeper,
+        browser_backend=browser_backend,
+        browser_proxy=browser_proxy,
     )
     return plugin["manifest"], plugin, ctx

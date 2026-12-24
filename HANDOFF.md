@@ -7,6 +7,67 @@
 - Slice 1 (storage layer): **DONE — pending user confirmation for Git commit.**
 - Slice 2 (capabilities + plugin_loader): **DONE — pending user confirmation for Git commit.**
 - Slice 3 (runtime workers + CLI + validation targets): **DONE — pending user confirmation for Git commit.**
+- Slice 4 (heavy capabilities: browser + media resumable downloads + fault-injection drills): **DONE — pending user confirmation for Git commit.**
+
+## Slice 4 Completion Record
+- `src/yggdrasil/capabilities/browser.py` — dynamic browser capability, zero playwright at import time:
+  - `BrowserBackend` Protocol (open_page / wait_for_selector / click / type_text / page_html / page_title /
+    page_url / page_responses / close) + `BrowserPage` facade + `BrowserResponse` (sensitive headers redacted
+    via `sanitize_headers`).
+  - `PlaywrightBrowserBackend` — `playwright` imported ONLY inside `_ensure_started` (AST-audited: no
+    module-level playwright import); clear `RuntimeError` when the `[browser]` extra is missing; proxy
+    injection via `launch(proxy=...)`; per-page response interception with header redaction.
+  - `FakeBrowserBackend` — fully-offline scripted backend (initial HTML + `after_clicks` transforms +
+    intercepted responses + action log); tests never download Chromium.
+  - `BrowserCapability` facade — proxy / timeout / extra-headers injection, `open_page()` and one-shot
+    `render(wait_selector, click_selector)` (page always closed), context-manager support.
+- `runtime/plugin_loader.py` — `build_capability_context` / `load_and_assemble` accept `browser_backend`
+  (+ `browser_proxy`); declared `browser` is wrapped in a `BrowserCapability` (injected fakes stay fake),
+  undeclared access still raises `CapabilityNotDeclaredError`.
+- `runtime/workers/media/` — media workshop (worker isolation: imports ZERO from watch/graph):
+  - `downloader.py` — `ResumableDownloader`: streaming chunked writes to `<store>/.parts/<task_id>.part`
+    (part file keyed by TASK so retries always find the partial bytes); HTTP `Range: bytes=<offset>-` resume
+    (handles a 200-restart when the server ignores Range); byte-count + SHA-256 verification BEFORE commit
+    (the hasher is seeded from the existing part file so the digest covers the whole file); commit through
+    `ArtifactStore.save` then `.part` cleanup; injectable `free_space_fn` disk head-room valve
+    (`InsufficientDiskSpaceError`, non-retryable) + optional `max_file_bytes` cap; per-call `lease_renewer`
+    keep-alive during chunk streaming; `RangeTransport`/`RangeDownload` Protocols + `HttpxRangeTransport`
+    default (httpx imported lazily, injectable transport for offline tests).
+  - `binary.py` — external binary executor abstraction: `BinaryRunner` Protocol + `SubprocessBinaryRunner`
+    (subprocess imported lazily inside `run`) + `FakeBinaryRunner`; sites never import subprocess —
+    `MediaWorker.run_binary` is the single call site for `yt-dlp`/`aria2`.
+  - `media.py` — `MediaWorker`: claims only `worker_type="media"`; `run_once(now=...)` /
+    `run_until_empty(max_tasks, now=...)`; downloads via task params (`url`, `content_type`,
+    `expected_size`, `expected_sha256`), lands Artifact + Record (`media.file`) + `artifact_saved` event;
+    failures classified (download errors retryable, disk exhaustion final).
+- `runtime/cli.py` — `ygg run --worker media` wired (`watch | graph | media`); `ygg --help` /
+  `ygg run --help` verified.
+- `pyproject.toml` — optional group `media = ["yt-dlp>=2024.0"]` added; playwright stays OUT of core deps.
+- Target C `sites/target_dynamic_browser/` (`full`, `workers:[graph]`, caps `[browser, rate_limit, retry]`):
+  connector drives `ctx.browser` (open → `wait_for_selector("#items")` → `click("#load-more")` → rendered
+  HTML) to reveal the full item list; no playwright import (AST-asserted in its offline test).
+- Target D `sites/target_media_pipeline/` (`full`, `workers:[graph, media]`, caps `[http, rate_limit, retry]`):
+  graph connector fetches the detail page via `ctx.http`, parses direct file links (size + SHA-256 + content
+  type) and dispatches `worker_type="media"` tasks; media worker streams each file — first file interrupted
+  at 50% then resumed via `Range` (first half never re-fetched), final SHA-256 verified, Artifact + Record
+  landed; cross-workshop coordination purely via the TaskStore ledger.
+- Tests: `tests/capabilities/test_browser.py` (fake-backend flows, header redaction, AST
+  no-module-level-playwright, gating); `tests/runtime/test_media_worker.py` (full streaming download +
+  part cleanup, mid-stream disconnect → byte-exact Range resume, lease heartbeat via counting store, disk
+  valve → dead_letter without spin, SHA-256 mismatch, media-only claiming); target C/D offline tests under
+  `sites/*/tests/`; `tests/integration/test_fault_injection.py` — five drills: (1) crash → lease expiry →
+  Worker B reclaims → stale Worker A fenced by `LeaseOwnershipError`; (2) transient 503 → `retry_wait` at
+  NOW+30 → success at backoff; (3) persistent 500 → `dead_letter` after max_attempts, no further claiming;
+  (4) large-file mid-stream disconnect → `Range` resume + `renew_lease` heartbeat + byte-identical SHA-256;
+  (5) disk-full valve (graceful dead_letter, no loop, no partial artifact) + 403×3 circuit-breaker
+  fast-fail (breaker rejects before any transport call). All offline: `tmp_path` + mock transports +
+  explicit UTC `now`; zero real network, zero `time.sleep()`.
+- Verification (Conda env `Yggdrasil`): `ruff check src tests` → **All checks passed**; `ygg --help` /
+  `ygg run --help` → prints `watch | graph | media`; `pytest -q` → **137 passed in ~4.8s** (includes
+  `tests/architecture/` AST boundary linter — media/browser additions are boundary-clean — plus contracts,
+  storage, capabilities, runtime, integration, and the two new targets).
+- Scope respected: `contracts/`, `storage/`, `workers/watch`, `workers/graph` untouched; no `exporter/`
+  logic written; playwright/yt-dlp never in core dependencies; sites never import playwright/subprocess.
 
 ## Slice 3 Completion Record
 - `src/yggdrasil/runtime/workers/_dispatch.py` — shared *pure* helpers only (no worker classes,
@@ -149,15 +210,15 @@
 - **Slice 4**: Heavy capabilities (`browser` via Playwright, `media` worker + resumable download), validated with Target C (dynamic page) and Target D (large file + cross-worker dispatch) + fault-injection suite.
 - **Slice 5**: `exporter/` commercial packager + Excel/CSV sinks + clean-environment export smoke test.
 
-## Active Slice Scope (Next: Slice 4)
-- Slice 3 (now complete) touched: `src/yggdrasil/runtime/**` (workers/_dispatch, workers/graph,
-  workers/watch, cli), `sites/target_static_html/**`, `sites/target_paginated_api/**`,
+## Active Slice Scope (Next: Slice 5)
+- Slice 4 (now complete) touched: `src/yggdrasil/capabilities/browser.py`, `src/yggdrasil/runtime/plugin_loader.py`,
+  `src/yggdrasil/runtime/workers/media/**`, `src/yggdrasil/runtime/cli.py`, `pyproject.toml` (media extra only),
+  `sites/target_dynamic_browser/**`, `sites/target_media_pipeline/**`, `tests/capabilities/**`,
   `tests/runtime/**`, `tests/integration/**`, `HANDOFF.md`.
-- Forbidden in Slice 3 (respected): Playwright/browser capability, `workers/media`, `exporter/`;
-  `contracts/`, `storage/`, `capabilities/` untouched.
-- Next (Slice 4): heavy capabilities — `browser` via Playwright, `media` worker + resumable
-  download, validated with Target C (dynamic page) and Target D (large file + cross-worker
-  dispatch) + fault-injection suite.
+- Forbidden in Slice 4 (respected): no `exporter/` logic; `contracts/`, `storage/`, `workers/watch`,
+  `workers/graph` untouched; playwright/yt-dlp never added to core dependencies; sites never import
+  playwright/subprocess/httpx.
+- Next (Slice 5): `exporter/` commercial packager + Excel/CSV sinks + clean-environment export smoke test.
 
 ## Acceptance Criteria for Slice 0
 1. `pip install -e ".[dev]"` succeeds inside Conda env `Yggdrasil`. ✅
