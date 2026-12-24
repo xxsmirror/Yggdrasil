@@ -2,6 +2,8 @@
 
 本地优先、模块化的个人网页数据采集基础设施。
 
+> **当前版本：v1.1.0**（AI 上下文压缩版）— 极简无状态定时发条 Scheduler、`ygg site new` 脚手架、AI 百行速查单 `docs/PLUGIN_API.md`。
+
 一个 monorepo，共享底层能力，站点之间零重复样板代码。任意站点插件都可由
 `exporter` 拆包成最小、可独立运行、可交付客户的 Python 包。
 

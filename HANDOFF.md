@@ -1,8 +1,8 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **v1.1 收官（Slice 6B）：极简定时发条 Scheduler + `ygg site new` 脚手架 + AI 百行上下文速查单 `docs/PLUGIN_API.md`** — 已完成，待用户确认 Git 提交并打 `v1.1.0` 标签。
-- Completed: Stage 1–5 (Core spec, storage, capabilities, runtime workers, heavy capabilities, commercial exporter) — all committed & tagged v1.0.0.
+- Active Stage: **v1.1 收官（Slice 6B）：极简定时发条 Scheduler + `ygg site new` 脚手架 + AI 百行上下文速查单 `docs/PLUGIN_API.md`** — **DONE — committed & tagged v1.1.0.** v1.1.0 已发布。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）。
 - Slice 0 (Stage 2): **DONE — committed.**
 - Slice 1 (storage layer): **DONE — committed.**
 - Slice 2 (capabilities + plugin_loader): **DONE — committed.**
@@ -10,15 +10,8 @@
 - Slice 4 (heavy capabilities: browser + media resumable downloads + fault-injection drills): **DONE — committed.**
 - Slice 5 (商业导出槽 CSV/Excel + 独立构建拆包机 `exporter/`（`ygg-export`）+ 脱离母仓黑盒冒烟测试 + 文档收官): **DONE — committed & tagged v1.0.0.**
 - Patch v1.0.1 (根系可靠性加固): **DONE — committed & tagged v1.0.1.**
-- Slice 6A (v1.1 前半程: TLS 指纹 / Cookie 传递 / Media 统一流式网络 + 插件松绑 + AST 清晰化): **DONE — pending user confirmation for Git commit.**
-- Completed: Stage 1–5 (Core spec, storage, capabilities, runtime workers, heavy capabilities, commercial exporter) — all committed & tagged v1.0.0.
-- Slice 0 (Stage 2): **DONE — committed.**
-- Slice 1 (storage layer): **DONE — committed.**
-- Slice 2 (capabilities + plugin_loader): **DONE — committed.**
-- Slice 3 (runtime workers + CLI + validation targets): **DONE — committed.**
-- Slice 4 (heavy capabilities: browser + media resumable downloads + fault-injection drills): **DONE — committed.**
-- Slice 5 (商业导出槽 CSV/Excel + 独立构建拆包机 `exporter/`（`ygg-export`）+ 脱离母仓黑盒冒烟测试 + 文档收官): **DONE — committed & tagged v1.0.0.**
-- Patch v1.0.1 (根系可靠性加固): **DONE — pending user confirmation for Git commit & tag v1.0.1.**
+- Slice 6A (v1.1 前半程: TLS 指纹 / Cookie 传递 / Media 统一流式网络 + 插件松绑 + AST 清晰化): **DONE — committed & tagged v1.1.0.**
+- Slice 6B (v1.1 收官: Scheduler + `ygg site new` + `docs/PLUGIN_API.md`): **DONE — committed & tagged v1.1.0.**
 
 ## Patch v1.0.1 Completion Record
 - `pyproject.toml` — version bumped to `1.0.1`; all dependency constraints tightened with upper bounds (e.g., `pydantic>=2.5,<3`, `httpx>=0.27,<1`).
