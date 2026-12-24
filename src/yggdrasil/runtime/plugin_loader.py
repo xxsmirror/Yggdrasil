@@ -13,6 +13,7 @@ instances (and an externally injected ``artifact_writer`` callback) into a
 from __future__ import annotations
 
 import importlib.util
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -27,9 +28,31 @@ MANIFEST_NAME = "manifest.yaml"
 PARSER_NAME = "parser.py"
 CONNECTOR_NAME = "connector.py"
 
+# site_id must be a valid identifier segment: alphanumeric + underscore + hyphen,
+# no path separators, no ".." traversal.
+_SITE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+def _validate_site_id(site_id: str) -> None:
+    """Reject site_id values that could escape the sites directory.
+
+    Disallows path separators, ``..`` traversal, and any non-identifier
+    characters. This prevents symlink or path-injection attacks via
+    malicious site_id values.
+    """
+    if not site_id or ".." in site_id or "/" in site_id or "\\" in site_id:
+        raise SitePluginError(
+            f"invalid site_id {site_id!r}: must not contain path separators or '..'"
+        )
+    if not _SITE_ID_PATTERN.match(site_id):
+        raise SitePluginError(
+            f"invalid site_id {site_id!r}: must match [a-zA-Z0-9_-]+"
+        )
+
 
 def load_manifest(sites_dir: str | Path, site_id: str) -> SiteManifest:
     """Read and validate ``sites/<site_id>/manifest.yaml`` into a SiteManifest."""
+    _validate_site_id(site_id)
     base = Path(sites_dir) / site_id
     manifest_path = base / MANIFEST_NAME
     if not manifest_path.is_file():
@@ -71,6 +94,7 @@ def load_plugin(
     Returns ``{"manifest", "parser", "connector"}``. ``require_connector``
     overrides the mode-derived requirement (used by tests).
     """
+    _validate_site_id(site_id)
     manifest = load_manifest(sites_dir, site_id)
     base = Path(sites_dir) / site_id
     parser = _load_module(base / PARSER_NAME, site_id, f"_site_{site_id}_parser")
@@ -103,7 +127,6 @@ def build_capability_context(
     backend is used but ``playwright`` is only imported on first use.
     """
     from yggdrasil.capabilities.auth import CredentialProvider
-    from yggdrasil.capabilities.browser import BrowserCapability
     from yggdrasil.capabilities.http import HTTPClient
     from yggdrasil.capabilities.proxy import sanitize_headers
     from yggdrasil.capabilities.rate_limit import RateLimiter
@@ -122,6 +145,8 @@ def build_capability_context(
         providers["http"] = lambda: client
 
     if "browser" in manifest.capabilities:
+        from yggdrasil.capabilities.browser import BrowserCapability
+
         if browser_backend is not None:
             capability = BrowserCapability(backend=browser_backend, proxy=browser_proxy)
             providers["browser"] = lambda: capability

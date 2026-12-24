@@ -25,7 +25,8 @@ Every success lands an :class:`Artifact` **and** a :class:`Record` plus an
 
 from __future__ import annotations
 
-from datetime import datetime
+from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 
 from yggdrasil.contracts.event import Event
@@ -65,6 +66,7 @@ class MediaWorker:
         lease_owner: str | None = None,
         lease_ttl_seconds: int = 60,
         lease_renew_seconds: int = 60,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._task_store = task_store
         self._artifact_store = artifact_store
@@ -77,6 +79,7 @@ class MediaWorker:
         self._lease_owner = lease_owner or f"media-{new_id()}"
         self._lease_ttl = lease_ttl_seconds
         self._lease_renew_seconds = lease_renew_seconds
+        self._clock = clock  # injectable clock for deterministic lease renewal
 
     # -- external binary extension point ---------------------------------------
 
@@ -102,10 +105,17 @@ class MediaWorker:
 
     # -- task processing -------------------------------------------------------
 
-    def _renew_lease(self, task: Task, now: datetime) -> None:
-        """Keep the long download's lease alive (anti-zombie safety valve)."""
+    def _renew_lease(self, task: Task) -> Callable[[], None]:
+        """Keep the long download's lease alive (anti-zombie safety valve).
+
+        Each call to the returned closure fetches the **current** time from
+        the injectable clock (defaulting to :func:`datetime.now` UTC), so
+        lease renewal always uses a fresh timestamp — never a stale one
+        captured at task start.
+        """
 
         def _renew() -> None:
+            now = self._clock() if self._clock is not None else datetime.now(UTC)
             self._task_store.renew_lease(
                 task.task_id, self._lease_owner, self._lease_renew_seconds, now=now
             )
@@ -137,7 +147,7 @@ class MediaWorker:
                 str(expected_sha256) if expected_sha256 is not None else None
             ),
             now=now,
-            lease_renewer=self._renew_lease(task, now),
+            lease_renewer=self._renew_lease(task),
         )
 
         record = Record(

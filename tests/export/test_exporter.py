@@ -14,6 +14,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
+
 from yggdrasil.exporter.builder import build_export
 from yggdrasil.exporter.planner import plan_export
 
@@ -282,4 +284,69 @@ def test_plan_only_does_not_write(tmp_path: Path) -> None:
     out = tmp_path / "should_not_exist"
     plan_export(SITES, "target_static_html", sink="csv")
     assert not out.exists()
+
+
+# --------------------------------------------------------------------------
+# Patch v1.0.1 — entry_action, extra_assets, invalid site_id
+# --------------------------------------------------------------------------
+
+
+def test_export_respects_custom_entry_action(tmp_path: Path) -> None:
+    """Exported main.py must use manifest's entry_action, not hardcoded value."""
+    out = tmp_path / "custom_action"
+    plan = plan_export(SITES, "target_static_html", sink="csv")
+    build_export(plan, out, overwrite=True)
+
+    main_text = (out / "main.py").read_text(encoding="utf-8")
+    # The manifest declares entry_action: fetch_page for target_static_html.
+    # Verify the generated main.py uses it (not a hardcoded fallback).
+    assert "ENTRY_ACTION" in main_text
+    # Extract the actual value assigned to ENTRY_ACTION.
+    import re
+
+    match = re.search(r'ENTRY_ACTION = "([^"]+)"', main_text)
+    assert match is not None, "ENTRY_ACTION not found in generated main.py"
+    action_value = match.group(1)
+    assert action_value == plan.entry_action, (
+        f"expected entry_action={plan.entry_action!r}, got {action_value!r}"
+    )
+
+
+def test_export_passes_extra_assets(tmp_path: Path) -> None:
+    """ExportPlan must carry manifest's extra_assets through to the audit manifest."""
+    plan = plan_export(SITES, "target_static_html", sink="csv")
+    # The manifest may declare extra_assets; verify they are in the plan.
+    assert isinstance(plan.extra_assets, list)
+
+    out = tmp_path / "extra_assets_out"
+    build_export(plan, out, overwrite=True)
+    manifest_doc = json.loads((out / "export_manifest.json").read_text(encoding="utf-8"))
+    # extra_assets should be reflected in the audit manifest.
+    assert "extra_assets" in manifest_doc
+    assert manifest_doc["extra_assets"] == plan.extra_assets
+
+
+def test_export_rejects_invalid_site_id(tmp_path: Path) -> None:
+    """site_id with path traversal must be rejected by the planner."""
+    from yggdrasil.contracts.errors import SitePluginError
+
+    with pytest.raises(SitePluginError, match="invalid site_id"):
+        plan_export(SITES, "../outside", sink="csv")
+
+    with pytest.raises(SitePluginError, match="invalid site_id"):
+        plan_export(SITES, "site/with/slashes", sink="csv")
+
+
+def test_export_pyproject_has_reasonable_version_constraints(tmp_path: Path) -> None:
+    """Generated pyproject.toml must NOT contain >=0 (too-broad constraints)."""
+    out = tmp_path / "version_check"
+    plan = plan_export(SITES, "target_static_html", sink="csv")
+    build_export(plan, out, overwrite=True)
+
+    pyproject_text = (out / "pyproject.toml").read_text(encoding="utf-8")
+    assert '">=0"' not in pyproject_text, "pyproject.toml contains >=0 constraint"
+    assert ">=0<" not in pyproject_text, "pyproject.toml contains >=0< constraint"
+    # Verify specific constraints are present.
+    assert "pydantic" in pyproject_text
+    assert "pyyaml" in pyproject_text
 

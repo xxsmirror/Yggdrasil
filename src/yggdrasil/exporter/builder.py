@@ -38,13 +38,24 @@ def _render_main(plan: ExportPlan) -> str:
         _MAIN_TEMPLATE.replace("__SITE_ID__", plan.site_id)
         .replace("__WORKER__", plan.worker)
         .replace("__WORKER_IMPORT__", worker_import)
-        .replace("__ACTION__", "fetch_page" if plan.worker == "graph" else "poll")
+        .replace("__ACTION__", plan.entry_action)
         .replace("__SINK__", plan.sink)
     )
 
 
 def _render_pyproject(plan: ExportPlan) -> str:
-    deps = ", ".join(f'"{d}>=0"' for d in plan.third_party_deps)
+    # Map each dependency to a reasonable lower-bound constraint (never >=0).
+    _DEP_CONSTRAINTS: dict[str, str] = {
+        "pydantic": ">=2.5,<3",
+        "pyyaml": ">=6.0,<7",
+        "httpx": ">=0.27,<1",
+        "openpyxl": ">=3.1,<4",
+    }
+    parts = []
+    for d in plan.third_party_deps:
+        constraint = _DEP_CONSTRAINTS.get(d, ">=1.0")
+        parts.append(f'"{d}{constraint}"')
+    deps = ", ".join(parts)
     return (
         "[build-system]\n"
         'requires = ["setuptools>=68", "wheel"]\n'
@@ -172,30 +183,6 @@ def _render_sinks_init(plan: ExportPlan) -> str:
     )
 
 
-def _patch_plugin_loader(out_dir: Path) -> None:
-    """Make the copied plugin_loader import browser lazily.
-
-    The parent ``runtime/plugin_loader.py`` imports ``browser`` eagerly at the
-    top of ``build_capability_context``; a trimmed export that omits
-    ``browser.py`` (undeclared capability) would fail to import. We rewrite the
-    copied file so the browser import only happens when the capability is
-    actually declared. (runtime/ itself is left untouched in the parent repo.)
-    """
-    path = out_dir / _SRC / "runtime" / "plugin_loader.py"
-    text = path.read_text(encoding="utf-8")
-    text = text.replace(
-        "    from yggdrasil.capabilities.browser import BrowserCapability\n",
-        "",
-    )
-    text = text.replace(
-        "    if \"browser\" in manifest.capabilities:\n        if browser_backend is not None:",
-        "    if \"browser\" in manifest.capabilities:\n"
-        "        from yggdrasil.capabilities.browser import BrowserCapability\n"
-        "        if browser_backend is not None:",
-    )
-    path.write_text(text, encoding="utf-8")
-
-
 def _copy_files(plan: ExportPlan, out_dir: Path, sites_dir: Path) -> None:
     """Copy every planned file into the output project tree.
 
@@ -243,7 +230,6 @@ def build_export(
     (out_dir / _SRC / "storage" / "sinks" / "__init__.py").write_text(
         _render_sinks_init(plan), encoding="utf-8"
     )
-    _patch_plugin_loader(out_dir)
 
     (out_dir / "main.py").write_text(_render_main(plan), encoding="utf-8")
     (out_dir / "pyproject.toml").write_text(_render_pyproject(plan), encoding="utf-8")
@@ -257,6 +243,8 @@ def build_export(
         "sink": plan.sink,
         "capabilities": plan.capabilities,
         "external_bins": plan.external_bins,
+        "entry_action": plan.entry_action,
+        "extra_assets": plan.extra_assets,
         "included_files": plan.files,
         "excluded_files": plan.excluded,
         "third_party_deps": plan.third_party_deps,

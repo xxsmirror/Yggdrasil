@@ -93,19 +93,51 @@ Versioned, structured business data extracted from an Artifact.
   - Step 2 (Claim): Select 1 task where `worker_type = ?` AND `status IN ('pending', 'retry_wait')` AND `next_run_at <= now`, ordered by `priority ASC, next_run_at ASC, created_at ASC`.
   - Update selected row: `status='leased'`, `attempt = attempt + 1`, `lease_owner = ?`, `lease_expires_at = now + lease_ttl_seconds`, `updated_at = now`.
 - `renew_lease(task_id, lease_owner, extend_seconds, now=None)`:
-  - Verify `status='leased'` and `lease_owner` matches; otherwise raise `LeaseOwnershipError`.
-  - Update `lease_expires_at = now + extend_seconds`.
+  - Atomic conditional UPDATE: `UPDATE tasks SET lease_expires_at = ? WHERE task_id = ? AND status = 'leased' AND lease_owner = ?`.
+  - If `cursor.rowcount != 1`: raise `LeaseOwnershipError`.
+  - This eliminates the check-then-act race; a stale worker can never overwrite a newer lease.
 - `mark_succeeded(task_id, lease_owner, now=None)`:
-  - Verify `status='leased'` and `lease_owner` matches; otherwise raise `LeaseOwnershipError`.
-  - Update `status='succeeded'`, clear lease fields.
+  - Atomic conditional UPDATE: `UPDATE tasks SET status = 'succeeded', lease_owner = NULL, lease_expires_at = NULL WHERE task_id = ? AND status = 'leased' AND lease_owner = ?`.
+  - If `cursor.rowcount != 1`: raise `LeaseOwnershipError`.
 - `mark_failed(task_id, lease_owner, error_msg, retryable=True, base_delay=30, max_delay=3600, jitter=0.0, now=None)`:
-  - Verify `status='leased'` and `lease_owner` matches; otherwise raise `LeaseOwnershipError`.
+  - Read `attempt` and `max_attempts` with the same atomic conditional guard.
   - Truncate `error_msg` to 1000 chars.
   - If `retryable` AND `attempt < max_attempts`:
     - `delay = min(base_delay * (2 ** (attempt - 1)), max_delay)` (plus optional jitter when `jitter > 0`).
-    - Set `status='retry_wait'`, `next_run_at = now + delay`, clear lease fields.
+    - Atomic conditional UPDATE: `SET status='retry_wait', next_run_at = ?, lease_owner = NULL, lease_expires_at = NULL WHERE task_id = ? AND status = 'leased' AND lease_owner = ?`.
+    - If `cursor.rowcount != 1`: raise `LeaseOwnershipError`.
   - Else:
-    - Set `status='dead_letter'`, clear lease fields.
+    - Atomic conditional UPDATE: `SET status='dead_letter', lease_owner = NULL, lease_expires_at = NULL WHERE task_id = ? AND status = 'leased' AND lease_owner = ?`.
+    - If `cursor.rowcount != 1`: raise `LeaseOwnershipError`.
+
+### 2.3 Execution Semantics — At-least-once (至少一次)
+
+The Yggdrasil execution model guarantees **at-least-once** semantics:
+
+- **Task execution**: A task is guaranteed to be executed **at least once**.
+  Due to lease expiration, network partitions, or worker crashes, a task
+  may be executed **more than once** (e.g., a worker claims a task, crashes
+  before `mark_succeeded`, the lease expires, and another worker re-claims
+  and re-executes it). This is by design — the system prioritizes *not losing
+  work* over *not duplicating work*.
+
+- **Idempotency**: Callers MUST supply a deterministic `idempotency_key` so
+  that duplicate executions are deduplicated at the storage layer. When
+  `dedupe_succeeded=True`, a previously-succeeded task with the same key is
+  not re-enqueued. When `dedupe_succeeded=False` (default), only active
+  tasks (`pending`/`leased`/`retry_wait`) are deduplicated; a new task
+  with the same key may be inserted after a prior task has succeeded.
+
+- **RecordStore idempotency**: `RecordStore.save()` uses `ON CONFLICT(record_id)
+  DO UPDATE`, so re-saving the same `record_id` is idempotent — the latest
+  content overwrites the prior version. This is safe under at-least-once
+  execution because the `content_hash` field enables callers to detect
+  actual changes (e.g., the Watch worker's diff logic).
+
+- **TaskStore atomicity**: All state transitions (`enqueue`, `claim_next`,
+  `renew_lease`, `mark_succeeded`, `mark_failed`) use `BEGIN IMMEDIATE`
+  transactions or atomic conditional UPDATEs to eliminate race conditions
+  under concurrent multi-process access.
 
 ## 3. Hand-Calculated Acceptance Baselines (Deterministic)
 

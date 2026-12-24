@@ -1,14 +1,44 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Stage 2 — Skeleton Initialization, Architecture Linter & First Commit**
-- Completed: Stage 1 (Core spec, modular rules, hand-calculated baselines finalized).
-- Slice 0 (Stage 2): **DONE — pending user confirmation for first atomic Git commit.**
-- Slice 1 (storage layer): **DONE — pending user confirmation for Git commit.**
-- Slice 2 (capabilities + plugin_loader): **DONE — pending user confirmation for Git commit.**
-- Slice 3 (runtime workers + CLI + validation targets): **DONE — pending user confirmation for Git commit.**
-- Slice 4 (heavy capabilities: browser + media resumable downloads + fault-injection drills): **DONE — pending user confirmation for Git commit.**
-- Slice 5 (商业导出槽 CSV/Excel + 独立构建拆包机 `exporter/`（`ygg-export`）+ 脱离母仓黑盒冒烟测试 + 文档收官): **DONE — pending user confirmation for Git commit & tag (v1.0.0).**
+- Active Stage: **Patch v1.0.1 — 根系可靠性加固（不扩新功能，只修已发现的真实并发/边界 Bug 与导出器细节）**
+- Completed: Stage 1–5 (Core spec, storage, capabilities, runtime workers, heavy capabilities, commercial exporter) — all committed & tagged v1.0.0.
+- Slice 0 (Stage 2): **DONE — committed.**
+- Slice 1 (storage layer): **DONE — committed.**
+- Slice 2 (capabilities + plugin_loader): **DONE — committed.**
+- Slice 3 (runtime workers + CLI + validation targets): **DONE — committed.**
+- Slice 4 (heavy capabilities: browser + media resumable downloads + fault-injection drills): **DONE — committed.**
+- Slice 5 (商业导出槽 CSV/Excel + 独立构建拆包机 `exporter/`（`ygg-export`）+ 脱离母仓黑盒冒烟测试 + 文档收官): **DONE — committed & tagged v1.0.0.**
+- Patch v1.0.1 (根系可靠性加固): **DONE — pending user confirmation for Git commit & tag v1.0.1.**
+
+## Patch v1.0.1 Completion Record
+- `pyproject.toml` — version bumped to `1.0.1`; all dependency constraints tightened with upper bounds (e.g., `pydantic>=2.5,<3`, `httpx>=0.27,<1`).
+- `src/yggdrasil/storage/task_store.py`:
+  - `enqueue()` now wraps check-and-insert in `BEGIN IMMEDIATE` transaction, eliminating the race window between SELECT and INSERT under concurrent callers.
+  - `renew_lease()`, `mark_succeeded()`, `mark_failed()` now use atomic conditional UPDATE (`WHERE status='leased' AND lease_owner=?`) with `cursor.rowcount == 1` check, raising `LeaseOwnershipError` on mismatch. Eliminates the check-then-act race completely.
+- `src/yggdrasil/runtime/workers/watch/watch.py`:
+  - Derived graph task idempotency key upgraded from `watch:{site_id}:{entity_key}` to `watch:{site_id}:{entity_key}:{content_hash}`, so a second content change produces a different key and is NOT deduplicated.
+- `src/yggdrasil/runtime/workers/media/media.py`:
+  - `MediaWorker.__init__` accepts injectable `clock: Callable[[], datetime]` (default `datetime.now(UTC)`).
+  - `_renew_lease()` closure now calls `self._clock()` on each renewal, ensuring fresh UTC time — never a stale start-time.
+- `src/yggdrasil/runtime/plugin_loader.py`:
+  - `browser` import moved inside `if "browser" in manifest.capabilities:` block (native lazy import); `_patch_plugin_loader()` hack removed from exporter.
+  - Added `_validate_site_id()` — rejects `..`, path separators, and non-identifier characters in `site_id`.
+- `src/yggdrasil/exporter/planner.py`:
+  - `ExportPlan` now carries `entry_action` and `extra_assets` from manifest.
+  - `plan_export()` validates `site_id` before any filesystem access.
+- `src/yggdrasil/exporter/builder.py`:
+  - Removed `_patch_plugin_loader()` (no longer needed — plugin_loader now has native lazy browser import).
+  - `_render_main()` uses `plan.entry_action` instead of hardcoded `fetch_page`/`poll`.
+  - `_render_pyproject()` writes reasonable version constraints (e.g., `>=2.5,<3`) instead of `>=0`.
+- `docs/spec.md` — Added section 2.3 "Execution Semantics — At-least-once (至少一次)" documenting the at-least-once guarantee, idempotency expectations, and TaskStore atomicity.
+- Tests added:
+  - `tests/storage/test_task_store.py`: `test_concurrent_enqueue_same_key_inserts_exactly_once` (8 threads, same key → exactly 1 row); `test_stale_lease_cannot_overwrite_newer_lease` (fencing proof).
+  - `tests/runtime/test_watch_worker.py`: `test_watch_content_hash_idempotency_key` (same entity changing content twice → 2 distinct graph tasks).
+  - `tests/runtime/test_media_worker.py`: `test_media_lease_renewal_uses_fresh_clock` (stepping clock proves lease extension uses fresh time).
+  - `tests/export/test_exporter.py`: `test_export_respects_custom_entry_action`, `test_export_passes_extra_assets`, `test_export_rejects_invalid_site_id`, `test_export_pyproject_has_reasonable_version_constraints`.
+  - `tests/runtime/test_plugin_loader.py`: `test_invalid_site_id_rejected` (path traversal & slashes rejected).
+- Verification (Conda env `Yggdrasil`): `ruff check src tests` → **All checks passed**; `pytest -q` → **all green** (includes AST boundary audit + export black-box smoke tests).
 
 ## Slice 5 Completion Record
 - `src/yggdrasil/storage/sinks/csv_sink.py` — `CsvSink`（纯 stdlib `csv`）：将 `Record` 列表展平写入 CSV，强制 `encoding="utf-8-sig"`（Windows Excel 双击中文不乱码），自动收集字段表头并保留核心元信息列（`entity_key`、`extracted_at` 等）。

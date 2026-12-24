@@ -160,10 +160,15 @@ class TaskStore:
 
         Returns ``(task_id, inserted)`` — ``inserted`` is ``False`` when the
         request was deduplicated against an existing task.
+
+        Uses ``BEGIN IMMEDIATE`` to atomically check-and-insert, eliminating
+        the race window between the SELECT and INSERT under concurrent callers.
         """
         ts = _now_or(now)
         cur = self._conn.cursor()
         try:
+            cur.execute("BEGIN IMMEDIATE;")
+
             # Active-task deduplication (always).
             cur.execute(
                 "SELECT task_id FROM tasks "
@@ -175,6 +180,7 @@ class TaskStore:
             )
             row = cur.fetchone()
             if row is not None:
+                cur.execute("COMMIT;")
                 return row["task_id"], False
 
             # Succeeded-task deduplication (opt-in).
@@ -187,6 +193,7 @@ class TaskStore:
                 )
                 row = cur.fetchone()
                 if row is not None:
+                    cur.execute("COMMIT;")
                     return row["task_id"], False
 
             cur.execute(
@@ -219,7 +226,14 @@ class TaskStore:
                     _iso(ts),
                 ),
             )
+            cur.execute("COMMIT;")
             return task.task_id, True
+        except Exception:
+            try:
+                cur.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
         finally:
             cur.close()
 
@@ -311,25 +325,27 @@ class TaskStore:
         extend_seconds: int,
         now: datetime | None = None,
     ) -> None:
+        """Extend the lease for a task owned by ``lease_owner``.
+
+        Uses an atomic conditional UPDATE (``WHERE status='leased' AND
+        lease_owner=?``) so a stale worker can never overwrite a newer lease.
+        Raises :class:`LeaseOwnershipError` when the lease is not owned by the
+        caller.
+        """
         ts = _now_or(now)
+        now_iso = _iso(ts)
+        new_expires = _iso(ts + timedelta(seconds=extend_seconds))
         cur = self._conn.cursor()
         try:
             cur.execute(
-                "SELECT status, lease_owner FROM tasks WHERE task_id = ?;",
-                (task_id,),
+                "UPDATE tasks SET lease_expires_at = ?, updated_at = ? "
+                "WHERE task_id = ? AND status = 'leased' AND lease_owner = ?;",
+                (new_expires, now_iso, task_id, lease_owner),
             )
-            row = cur.fetchone()
-            if row is None:
-                raise LeaseOwnershipError(f"Task {task_id!r} not found")
-            if row["status"] != "leased" or row["lease_owner"] != lease_owner:
+            if cur.rowcount != 1:
                 raise LeaseOwnershipError(
                     f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
                 )
-            cur.execute(
-                "UPDATE tasks SET lease_expires_at = ?, updated_at = ? "
-                "WHERE task_id = ?;",
-                (_iso(ts + timedelta(seconds=extend_seconds)), _iso(ts), task_id),
-            )
         finally:
             cur.close()
 
@@ -339,26 +355,26 @@ class TaskStore:
         lease_owner: str,
         now: datetime | None = None,
     ) -> None:
+        """Mark a task as succeeded, fencing on lease ownership.
+
+        Uses an atomic conditional UPDATE so a stale worker can never
+        overwrite a newer lease. Raises :class:`LeaseOwnershipError` on
+        mismatch.
+        """
         ts = _now_or(now)
         now_iso = _iso(ts)
         cur = self._conn.cursor()
         try:
             cur.execute(
-                "SELECT status, lease_owner FROM tasks WHERE task_id = ?;",
-                (task_id,),
+                "UPDATE tasks SET status = 'succeeded', lease_owner = NULL, "
+                "lease_expires_at = NULL, updated_at = ? "
+                "WHERE task_id = ? AND status = 'leased' AND lease_owner = ?;",
+                (now_iso, task_id, lease_owner),
             )
-            row = cur.fetchone()
-            if row is None:
-                raise LeaseOwnershipError(f"Task {task_id!r} not found")
-            if row["status"] != "leased" or row["lease_owner"] != lease_owner:
+            if cur.rowcount != 1:
                 raise LeaseOwnershipError(
                     f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
                 )
-            cur.execute(
-                "UPDATE tasks SET status = 'succeeded', lease_owner = NULL, "
-                "lease_expires_at = NULL, updated_at = ? WHERE task_id = ?;",
-                (now_iso, task_id),
-            )
         finally:
             cur.close()
 
@@ -373,20 +389,25 @@ class TaskStore:
         jitter: float = 0.0,
         now: datetime | None = None,
     ) -> None:
+        """Record a failure, transitioning to retry_wait or dead_letter.
+
+        Uses an atomic conditional UPDATE so a stale worker can never
+        overwrite a newer lease. Raises :class:`LeaseOwnershipError` on
+        mismatch.
+        """
         ts = _now_or(now)
         now_iso = _iso(ts)
         truncated = (error_msg or "")[:1000]
         cur = self._conn.cursor()
         try:
+            # Read attempt/max_attempts first (needed for backoff calculation).
             cur.execute(
-                "SELECT status, lease_owner, attempt, max_attempts "
-                "FROM tasks WHERE task_id = ?;",
-                (task_id,),
+                "SELECT attempt, max_attempts FROM tasks "
+                "WHERE task_id = ? AND status = 'leased' AND lease_owner = ?;",
+                (task_id, lease_owner),
             )
             row = cur.fetchone()
             if row is None:
-                raise LeaseOwnershipError(f"Task {task_id!r} not found")
-            if row["status"] != "leased" or row["lease_owner"] != lease_owner:
                 raise LeaseOwnershipError(
                     f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
                 )
@@ -400,16 +421,26 @@ class TaskStore:
                 cur.execute(
                     "UPDATE tasks SET status = 'retry_wait', next_run_at = ?, "
                     "lease_owner = NULL, lease_expires_at = NULL, "
-                    "last_error = ?, updated_at = ? WHERE task_id = ?;",
-                    (next_run, truncated, now_iso, task_id),
+                    "last_error = ?, updated_at = ? "
+                    "WHERE task_id = ? AND status = 'leased' AND lease_owner = ?;",
+                    (next_run, truncated, now_iso, task_id, lease_owner),
                 )
+                if cur.rowcount != 1:
+                    raise LeaseOwnershipError(
+                        f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
+                    )
             else:
                 cur.execute(
                     "UPDATE tasks SET status = 'dead_letter', lease_owner = NULL, "
                     "lease_expires_at = NULL, last_error = ?, "
-                    "updated_at = ? WHERE task_id = ?;",
-                    (truncated, now_iso, task_id),
+                    "updated_at = ? "
+                    "WHERE task_id = ? AND status = 'leased' AND lease_owner = ?;",
+                    (truncated, now_iso, task_id, lease_owner),
                 )
+                if cur.rowcount != 1:
+                    raise LeaseOwnershipError(
+                        f"Lease for task {task_id!r} is not owned by {lease_owner!r}"
+                    )
         finally:
             cur.close()
 

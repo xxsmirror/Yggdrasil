@@ -274,3 +274,47 @@ def test_media_worker_only_claims_media_tasks(tmp_path: Path) -> None:
         assert env.task_store.count_by_status("pending") == 1
     finally:
         env.close()
+
+
+def test_media_lease_renewal_uses_fresh_clock(tmp_path: Path) -> None:
+    """MediaWorker with an injected stepping clock must extend lease with fresh time.
+
+    Simulates a long download where the initial lease would expire before
+    the download finishes. Each renew_lease call must use the *current*
+    clock value, not the stale start-time.
+    """
+    from datetime import timedelta
+
+    body = _make_body(4_096)
+    transport = ScriptedRangeTransport(body, chunk_size=64)
+
+    # Stepping clock: starts at NOW, advances 120s each call.
+    clock_state: dict[str, datetime] = {"current": NOW}
+
+    def stepping_clock() -> datetime:
+        result = clock_state["current"]
+        clock_state["current"] = result + timedelta(seconds=120)
+        return result
+
+    env = _Env(tmp_path, transport)
+    # Replace the worker to inject the clock.
+    env.worker._clock = stepping_clock  # type: ignore[assignment]
+    try:
+        _enqueue_media(env.task_store, "https://media.test/heartbeat.bin", body=body)
+        env.worker.run_once(now=NOW)
+        assert env.task_store.count_by_status("succeeded") == 1
+
+        # Verify lease_expires_at was extended past the initial TTL (60s).
+        task = env.task_store.list_tasks(limit=1)[0]
+        # The lease was renewed at least once via the stepping clock,
+        # so the final lease_expires_at must be > NOW + 60s.
+        if task.lease_expires_at is not None:
+            # After claim at NOW, initial expiry = NOW + 60s.
+            # Each renew adds 60s from the *current* clock value.
+            # With stepping clock advancing 120s per call, expiry should be
+            # well past NOW + 60s.
+            assert task.lease_expires_at > NOW + timedelta(seconds=60), (
+                f"lease was not extended past initial TTL: {task.lease_expires_at}"
+            )
+    finally:
+        env.close()

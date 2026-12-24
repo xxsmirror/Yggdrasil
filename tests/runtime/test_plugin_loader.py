@@ -166,3 +166,20 @@ def test_full_plugin_loads_connector_and_parser(tmp_path: Path) -> None:
     _, _, ctx = load_and_assemble(tmp_path, "fullctx")
     retry = ctx.retry
     assert retry is not None  # {"policy", "breaker"} wired
+
+
+# --------------------------------------------------------------------------
+# Patch v1.0.1 — site_id security validation
+# --------------------------------------------------------------------------
+
+
+def test_invalid_site_id_rejected(tmp_path: Path) -> None:
+    """site_id with path traversal must be rejected."""
+    with pytest.raises(SitePluginError, match="invalid site_id"):
+        load_manifest(tmp_path, "../outside")
+
+    with pytest.raises(SitePluginError, match="invalid site_id"):
+        load_manifest(tmp_path, "site/with/slashes")
+
+    with pytest.raises(SitePluginError, match="invalid site_id"):
+        load_plugin(tmp_path, "../outside")

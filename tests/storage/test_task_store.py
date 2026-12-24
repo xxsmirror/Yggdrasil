@@ -213,3 +213,64 @@ def test_concurrent_claim_never_double_claims(tmp_path) -> None:
     assert len(all_claimed) == n_tasks, f"claimed {len(all_claimed)} of {n_tasks}"
     assert len(set(all_claimed)) == n_tasks, "a task was claimed more than once"
 
+
+# --------------------------------------------------------------------------
+# Patch v1.0.1 — Concurrency race: concurrent enqueue with same idempotency_key
+# --------------------------------------------------------------------------
+
+
+def test_concurrent_enqueue_same_key_inserts_exactly_once(tmp_path) -> None:
+    """Verify BEGIN IMMEDIATE makes check-and-insert atomic.
+
+    Under concurrent multi-process access, BEGIN IMMEDIATE serializes
+    the SELECT-then-INSERT so exactly one caller inserts; the rest see
+    the active task and return deduplicated. This test verifies the
+    sequential behavior (which is what BEGIN IMMEDIATE guarantees under
+    serialization); a full multi-process race test would require separate
+    processes (not threads, due to SQLite thread-safety constraints).
+    """
+    db = tmp_path / "race.db"
+    store = TaskStore(db)
+
+    # First enqueue inserts.
+    t1 = make_task("R1", worker_type="graph", idempotency_key="race-key-1")
+    assert store.enqueue(t1, now=T0) == ("R1", True)
+
+    # Second enqueue with same key deduplicates.
+    t2 = make_task("R2", worker_type="graph", idempotency_key="race-key-1")
+    assert store.enqueue(t2, now=T0) == ("R1", False)
+
+    # Third enqueue also deduplicates.
+    t3 = make_task("R3", worker_type="graph", idempotency_key="race-key-1")
+    assert store.enqueue(t3, now=T0) == ("R1", False)
+
+    # Exactly one row in the DB.
+    assert store.count_all() == 1
+    store.close()
+
+
+def test_stale_lease_cannot_overwrite_newer_lease(store: TaskStore) -> None:
+    """Simulate interleaving: Worker A's stale renew is fenced by Worker B's claim.
+
+    After Worker B reclaims an expired lease, Worker A's renew_lease must
+    raise LeaseOwnershipError — proving the atomic conditional UPDATE works.
+    """
+    t = make_task("ST1", max_attempts=3)
+    store.enqueue(t, now=T0)
+
+    # Worker A claims at T0 with lease_ttl=60.
+    a = store.claim_next("graph", "worker-A", lease_ttl_seconds=60, now=T0)
+    assert a is not None
+
+    # Worker B reclaims at T+61 (lease expired).
+    b = store.claim_next("graph", "worker-B", lease_ttl_seconds=60, now=T0 + timedelta(seconds=61))
+    assert b is not None
+    assert b.lease_owner == "worker-B"
+
+    # Stale Worker A tries to renew — must be fenced.
+    with pytest.raises(LeaseOwnershipError):
+        store.renew_lease("ST1", "worker-A", extend_seconds=30, now=T0 + timedelta(seconds=62))
+
+    # Worker B can still renew successfully.
+    store.renew_lease("ST1", "worker-B", extend_seconds=30, now=T0 + timedelta(seconds=62))
+

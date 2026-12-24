@@ -119,3 +119,53 @@ def test_watch_diffing_across_three_rounds(tmp_path: Path) -> None:
     finally:
         env.close(client)
 
+
+def test_watch_content_hash_idempotency_key(tmp_path: Path) -> None:
+    """Same entity changing content twice must enqueue TWO graph tasks.
+
+    The idempotency key now includes content_hash, so a second content
+    change produces a different key and is NOT deduplicated.
+    """
+    handler, state = _make_handler()
+    client = HTTPClient(transport=httpx.MockTransport(handler))
+    env = _Env(tmp_path, client)
+    try:
+        # Round 1: entity "a" first-seen with value=10.
+        state["queue"] = [  # type: ignore[assignment]
+            {"items": [{"id": "a", "value": 10, "url": "https://api.test/a"}],
+             "next_cursor": None}
+        ]
+        _enqueue_watch(env.task_store, 1)
+        env.worker.run_once(now=NOW)
+        assert len(env.task_store.list_tasks(worker_type="graph")) == 0  # first sight, no graph task
+
+        # Round 2: entity "a" changes to value=20 -> 1 diff + 1 graph task.
+        state["queue"] = [  # type: ignore[assignment]
+            {"items": [{"id": "a", "value": 20, "url": "https://api.test/a"}],
+             "next_cursor": None}
+        ]
+        _enqueue_watch(env.task_store, 2)
+        env.worker.run_once(now=NOW)
+        graph_tasks = env.task_store.list_tasks(worker_type="graph")
+        assert len(graph_tasks) == 1
+        assert graph_tasks[0].params.get("entity_key") == "a"
+
+        # Round 3: entity "a" changes AGAIN to value=30 -> must enqueue a 2nd graph task.
+        state["queue"] = [  # type: ignore[assignment]
+            {"items": [{"id": "a", "value": 30, "url": "https://api.test/a"}],
+             "next_cursor": None}
+        ]
+        _enqueue_watch(env.task_store, 3)
+        env.worker.run_once(now=NOW)
+        graph_tasks = env.task_store.list_tasks(worker_type="graph")
+        assert len(graph_tasks) == 2, (
+            "second content change must produce a new graph task "
+            "(idempotency key includes content_hash)"
+        )
+
+        # Verify the two graph tasks have different idempotency keys.
+        keys = {t.idempotency_key for t in graph_tasks}
+        assert len(keys) == 2, f"expected 2 distinct keys, got {keys}"
+    finally:
+        env.close(client)
+

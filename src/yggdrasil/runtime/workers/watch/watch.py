@@ -112,7 +112,7 @@ class WatchWorker:
                 action="fetch_entity",
                 target_url=str(target_url) if target_url else None,
                 params={"entity_key": record.entity_key},
-                idempotency_key=f"watch:{record.site_id}:{record.entity_key}",
+                idempotency_key=f"watch:{record.site_id}:{record.entity_key}:{record.content_hash}",
                 priority=50,
             )
             _enqueue_spec(

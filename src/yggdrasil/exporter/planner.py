@@ -75,6 +75,8 @@ class ExportPlan:
     sink: str
     capabilities: list[str]
     external_bins: list[str]
+    entry_action: str = "poll"
+    extra_assets: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     excluded: list[str] = field(default_factory=list)
     third_party_deps: list[str] = field(default_factory=list)
@@ -124,6 +126,18 @@ def plan_export(
         Override the manifest's entry worker (``watch`` / ``graph`` /
         ``media``). When ``None`` the manifest entry worker is used.
     """
+    # Validate site_id before any filesystem access.
+    import re
+
+    if not site_id or ".." in site_id or "/" in site_id or "\\" in site_id:
+        raise SitePluginError(
+            f"invalid site_id {site_id!r}: must not contain path separators or '..'"
+        )
+    if not re.match(r"^[a-zA-Z0-9_-]+$", site_id):
+        raise SitePluginError(
+            f"invalid site_id {site_id!r}: must match [a-zA-Z0-9_-]+"
+        )
+
     sites_dir = Path(sites_dir)
     manifest = load_manifest(sites_dir, site_id)
     site_dir = sites_dir / site_id
@@ -195,6 +209,8 @@ def plan_export(
         sink=resolved_sink,
         capabilities=caps,
         external_bins=list(manifest.external_bins),
+        entry_action=manifest.export.entry_action,
+        extra_assets=list(manifest.export.extra_assets),
         files=sorted(set(files)),
         excluded=sorted(excluded),
         third_party_deps=ordered_deps,
