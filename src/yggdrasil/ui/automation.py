@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from yggdrasil.storage.lock import LOCK_BUSY_MESSAGE, MaintenanceLockError
 from yggdrasil.ui import service
 
 logger = logging.getLogger(__name__)
@@ -35,7 +36,7 @@ class UISettingsFile(BaseModel):
 
     auto_collect_enabled: bool = True
     check_interval_minutes: int = Field(default=30, ge=1, le=1440)
-    auto_maintenance_enabled: bool = True
+    auto_maintenance_enabled: bool = False
     last_auto_run_at: str | None = None
     last_auto_status: str = "idle"
     last_auto_message: str = ""
@@ -202,21 +203,39 @@ class AutoCollectDaemon:
             notes.append(str(c_res.get("message") or "采集已触发"))
 
         maintenance_at: str | None = None
+        maintenance_skipped = False
         if ran_maintenance:
             # Mark attempted first-day slot after attempt completes (persisted below),
             # so a failing archive step does not spin every interval all day.
+            # Exception: when another maintenance task holds the directory lock,
+            # skip cleanly (log only) WITHOUT consuming today's maintenance slot.
+            a_res: dict[str, Any] | None = None
+            g_res: dict[str, Any] | None = None
             try:
                 a_res = service.run_archive(self.data_dir, dry_run=False)
+            except MaintenanceLockError as exc:
+                maintenance_skipped = True
+                logger.warning("自动归档撞锁跳过：%s", exc)
             except Exception as exc:  # noqa: BLE001 - surfaced in status message
                 a_res = {"ok": False, "message": f"自动归档异常：{type(exc).__name__}: {exc}"}
-            try:
-                g_res = service.run_gc(self.data_dir, dry_run=False)
-            except Exception as exc:  # noqa: BLE001 - surfaced in status message
-                g_res = {"ok": False, "message": f"自动清理异常：{type(exc).__name__}: {exc}"}
-            ok_flags.extend([bool(a_res.get("ok")), bool(g_res.get("ok"))])
-            notes.append(f"每日维护：归档{'成功' if a_res.get('ok') else '未成功'}、"
-                         f"清理{'成功' if g_res.get('ok') else '未成功'}")
-            maintenance_at = now_utc.isoformat()
+
+            if not maintenance_skipped:
+                try:
+                    g_res = service.run_gc(self.data_dir, dry_run=False)
+                except MaintenanceLockError as exc:
+                    maintenance_skipped = True
+                    logger.warning("自动清理撞锁跳过：%s", exc)
+                except Exception as exc:  # noqa: BLE001 - surfaced in status message
+                    g_res = {"ok": False, "message": f"自动清理异常：{type(exc).__name__}: {exc}"}
+
+            if maintenance_skipped or a_res is None or g_res is None:
+                ran_maintenance = False
+                notes.append(f"每日维护已跳过（{LOCK_BUSY_MESSAGE}），稍后周期再试。")
+            else:
+                ok_flags.extend([bool(a_res.get("ok")), bool(g_res.get("ok"))])
+                notes.append(f"每日维护：归档{'成功' if a_res.get('ok') else '未成功'}、"
+                             f"清理{'成功' if g_res.get('ok') else '未成功'}")
+                maintenance_at = now_utc.isoformat()
 
         status_text = (
             "ok" if all(ok_flags) else ("partial" if any(ok_flags) else "failed")

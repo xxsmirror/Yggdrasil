@@ -14,6 +14,7 @@ this prevents uncontrolled hammering of a target site.
 from __future__ import annotations
 
 import threading
+import time
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import Enum
@@ -69,7 +70,11 @@ def backoff_delay(
 
 
 class RetryPolicy:
-    """Retries a callable with exponential backoff until it succeeds or gives up."""
+    """Retries a callable with exponential backoff until it succeeds or gives up.
+
+    By default backoff waits use the real ``time.sleep``; offline tests MUST
+    inject an explicit no-op or fake ``sleeper`` to stay fast and deterministic.
+    """
 
     def __init__(
         self,
@@ -89,7 +94,7 @@ class RetryPolicy:
         self._base_delay = base_delay
         self._max_delay = max_delay
         self._jitter = jitter
-        self._sleeper: Sleeper = sleeper or (lambda _s: None)
+        self._sleeper: Sleeper = time.sleep if sleeper is None else sleeper
         self._clock: Clock = clock or utc_now
 
     def execute(

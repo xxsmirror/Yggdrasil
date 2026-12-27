@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import time
+from unittest.mock import patch
+
 import pytest
 
 from tests.capabilities._helpers import FakeClock, FakeSleeper
@@ -160,3 +163,63 @@ def test_breaker_success_resets_counter() -> None:
     breaker.record_result(status=403)
     breaker.record_result(status=403)
     assert breaker.state is CircuitState.CLOSED  # never reached threshold
+
+
+def test_retry_policy_default_sleeper_is_real_time_sleep() -> None:
+    policy = RetryPolicy()
+    assert policy._sleeper is time.sleep
+
+    with patch("time.sleep") as mock_sleep:
+        bound = RetryPolicy(base_delay=0.5, max_attempts=3)
+        calls = {"n": 0}
+
+        def flaky() -> str:
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise RetryableError("503")
+            return "ok"
+
+        assert bound.execute(flaky) == "ok"
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [0.5, 1.0]
+
+
+def test_retry_policy_explicit_mock_sleeper_receives_backoff_seconds() -> None:
+    sleeps: list[float] = []
+    policy = RetryPolicy(
+        max_attempts=4, base_delay=1.5, max_delay=4.0, sleeper=sleeps.append
+    )
+    with pytest.raises(RetryableError):
+        policy.execute(lambda: (_ for _ in ()).throw(RetryableError("boom")))
+    # Delays: min(1.5,4)=1.5, min(3,4)=3.0, min(6,4)=4.0 (no sleep after last attempt).
+    assert sleeps == [1.5, 3.0, 4.0]
+
+
+def test_http_client_default_retry_uses_time_sleep_when_unset() -> None:
+    from unittest.mock import call
+
+    import httpx
+
+    from yggdrasil.capabilities.http import HTTPClient
+
+    state = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["n"] += 1
+        if state["n"] == 1:
+            return httpx.Response(503, content=b"later")
+        return httpx.Response(200, content=b"ok")
+
+    with patch("time.sleep") as mock_sleep:
+        client = HTTPClient(
+            transport=httpx.MockTransport(handler),
+            retry={"max_attempts": 3, "base_delay": 2.0},
+            breaker={"threshold": 10},
+            sleeper=None,
+        )
+        try:
+            assert client._retry_policy._sleeper is mock_sleep
+            resp = client.get("https://example.test/flaky")
+        finally:
+            client.close()
+    assert resp.status_code == 200 and state["n"] == 2
+    assert mock_sleep.call_args_list == [call(2.0)]

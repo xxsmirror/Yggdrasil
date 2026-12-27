@@ -14,6 +14,7 @@ SQLite strictly read-only and never unlinks or vacuums anything.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -25,6 +26,7 @@ from yggdrasil.storage.artifact_store import (
     RETENTION_NORMAL,
     ArtifactStore,
 )
+from yggdrasil.storage.lock import maintenance_lock
 from yggdrasil.storage.manifest import load_manifest, manifest_path
 from yggdrasil.storage.policy import StoragePolicy
 
@@ -448,6 +450,20 @@ def _gc_single_db(
 
 
 def run_storage_gc(
+    data_dir: str | Path,
+    policy: StoragePolicy | None = None,
+    *,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> GCReport:
+    """Execute storage GC under the maintenance lock (skipped when ``dry_run=True``)."""
+    root = Path(data_dir)
+    guard = maintenance_lock(root) if not dry_run else nullcontext()
+    with guard:
+        return _run_storage_gc_impl(root, policy, dry_run=dry_run, now=now)
+
+
+def _run_storage_gc_impl(
     data_dir: str | Path,
     policy: StoragePolicy | None = None,
     *,

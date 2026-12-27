@@ -13,9 +13,10 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import Body, FastAPI, Query
+from fastapi import Body, FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 
+from yggdrasil.storage.lock import MaintenanceLockError
 from yggdrasil.ui import service
 from yggdrasil.ui.automation import AutoCollectDaemon, UISettingsPatch, save_settings_patch
 
@@ -159,7 +160,10 @@ def create_app(
     ) -> dict[str, Any]:
         """Run storage lifecycle GC (optional ``{"dry_run": true}``)."""
         dry_run = bool(payload.get("dry_run", False)) if payload else False
-        return service.run_gc(data_path, dry_run=dry_run)
+        try:
+            return service.run_gc(data_path, dry_run=dry_run)
+        except MaintenanceLockError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/actions/archive")
     def api_action_archive(
@@ -167,6 +171,9 @@ def create_app(
     ) -> dict[str, Any]:
         """Run cold-lake Parquet archive (optional ``{"dry_run": true}``)."""
         dry_run = bool(payload.get("dry_run", False)) if payload else False
-        return service.run_archive(data_path, dry_run=dry_run)
+        try:
+            return service.run_archive(data_path, dry_run=dry_run)
+        except MaintenanceLockError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     return app

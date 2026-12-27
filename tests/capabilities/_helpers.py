@@ -44,4 +44,6 @@ def make_offline_client(handler: Any) -> Any:
 
     from yggdrasil.capabilities.http import HTTPClient
 
-    return HTTPClient(transport=httpx.MockTransport(handler))
+    return HTTPClient(
+        transport=httpx.MockTransport(handler), sleeper=lambda _s: None
+    )

@@ -22,6 +22,7 @@ Three lifecycle tiers (resolved via ``policy.resolve(schema_id=...)``):
 from __future__ import annotations
 
 import json
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -34,6 +35,7 @@ from yggdrasil.storage.archiver import (
     _to_utc,
     write_parquet_atomic,
 )
+from yggdrasil.storage.lock import maintenance_lock
 from yggdrasil.storage.manifest import (
     lake_root,
     load_manifest,
@@ -496,6 +498,23 @@ def _run_daily_decay_rollup(
 
 
 def run_storage_rollup(
+    data_dir: str | Path,
+    policy: StoragePolicy | None = None,
+    *,
+    dry_run: bool = False,
+    now: datetime | None = None,
+    schema_id: str | None = None,
+) -> RollupReport:
+    """Run cold rollup under the cross-process maintenance lock (unless ``dry_run``)."""
+    root = Path(data_dir)
+    guard = maintenance_lock(root) if not dry_run else nullcontext()
+    with guard:
+        return _run_storage_rollup_impl(
+            root, policy, dry_run=dry_run, now=now, schema_id=schema_id
+        )
+
+
+def _run_storage_rollup_impl(
     data_dir: str | Path,
     policy: StoragePolicy | None = None,
     *,

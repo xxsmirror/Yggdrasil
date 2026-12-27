@@ -21,6 +21,7 @@ from yggdrasil.runtime.runner import run_worker_pool
 from yggdrasil.runtime.scheduler import tick as scheduler_tick
 from yggdrasil.runtime.site_test import run_site_test
 from yggdrasil.storage.gc import collect_storage_stats, format_bytes, run_storage_gc
+from yggdrasil.storage.lock import MaintenanceLockError
 from yggdrasil.storage.policy import StoragePolicy
 from yggdrasil.storage.task_store import TaskStore
 
@@ -508,6 +509,8 @@ def run_archive(data_dir: str | Path, *, dry_run: bool = False) -> dict[str, Any
             data_dir, StoragePolicy(), dry_run=dry_run
         )
         report = report_obj.to_dict()
+    except MaintenanceLockError:
+        raise  # surfaced by the HTTP layer as 409 Conflict
     except Exception as exc:  # noqa: BLE001 - includes missing pyarrow [lake] hint
         raw = f"{type(exc).__name__}: {exc}"
         if "pyarrow" in raw.lower() or "[lake]" in raw.lower():

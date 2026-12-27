@@ -676,7 +676,7 @@ def test_settings_defaults_and_persistence(tmp_path: Path) -> None:
     body = c.get("/api/settings").json()
     assert body["auto_collect_enabled"] is True
     assert body["check_interval_minutes"] == 30
-    assert body["auto_maintenance_enabled"] is True
+    assert body["auto_maintenance_enabled"] is False  # safe default off (Patch v1.3.1)
     assert body["last_auto_run_at"] is None and body["last_auto_status"] == "idle"
 
     updated = c.post(
@@ -686,7 +686,7 @@ def test_settings_defaults_and_persistence(tmp_path: Path) -> None:
     assert updated.status_code == 200
     assert updated.json()["auto_collect_enabled"] is False
     assert updated.json()["check_interval_minutes"] == 15
-    assert updated.json()["auto_maintenance_enabled"] is True
+    assert updated.json()["auto_maintenance_enabled"] is False
 
     raw_file = json.loads((data_dir / "ui_settings.json").read_text(encoding="utf-8"))
     assert raw_file["auto_collect_enabled"] is False
@@ -732,11 +732,19 @@ def test_daemon_switch_control_and_daily_maintenance(
     monkeypatch.setattr(service, "run_archive", fake_archive)
     monkeypatch.setattr(service, "run_gc", fake_gc)
 
+    # Auto-maintenance is opt-in now: default fresh settings skip archive/gc.
     daemon = app.state.auto_daemon
-    # Day 1 first tick: collect + daily archive/gc once.
+    default_tick = daemon.run_check_once(now=T0)
+    assert default_tick["ran_maintenance"] is False
+    assert calls == {"collect": 1, "archive": 0, "gc": 0}
+
+    # User explicitly opts in -> daily maintenance enabled and respected.
+    enabled = c.post("/api/settings", json={"auto_maintenance_enabled": True})
+    assert enabled.json()["auto_maintenance_enabled"] is True
+    # Day 1 first tick after opt-in: collect + daily archive/gc once.
     first = daemon.run_check_once(now=T0)
     assert first["ran_collect"] is True and first["ran_maintenance"] is True
-    assert calls == {"collect": 1, "archive": 1, "gc": 1}
+    assert calls == {"collect": 2, "archive": 1, "gc": 1}
     s1 = c.get("/api/settings").json()
     assert s1["last_auto_run_at"] is not None and s1["last_auto_status"] == "ok"
     assert s1["last_maintenance_at"] is not None
@@ -744,24 +752,24 @@ def test_daemon_switch_control_and_daily_maintenance(
     # Same-day subsequent interval: collect runs again, maintenance capped at once/day.
     second = daemon.run_check_once(now=T0 + timedelta(minutes=30))
     assert second["ran_maintenance"] is False
-    assert calls == {"collect": 2, "archive": 1, "gc": 1}
+    assert calls == {"collect": 3, "archive": 1, "gc": 1}
 
     # Turning auto_collect off via API prevents collection; maintenance still obeys its flag.
     c.post("/api/settings", json={"auto_collect_enabled": False})
     skipped = daemon.run_check_once(now=T0 + timedelta(minutes=60))
     assert skipped["status"] == "skipped"
-    assert calls == {"collect": 2, "archive": 1, "gc": 1}
+    assert calls == {"collect": 3, "archive": 1, "gc": 1}
 
     # Next calendar day: daily maintenance runs again, collect stays off.
     next_day = daemon.run_check_once(now=T0 + timedelta(days=1))
     assert next_day["ran_collect"] is False and next_day["ran_maintenance"] is True
-    assert calls == {"collect": 2, "archive": 2, "gc": 2}
+    assert calls == {"collect": 3, "archive": 2, "gc": 2}
 
     # Turning auto_maintenance off too suppresses all background work.
     c.post("/api/settings", json={"auto_maintenance_enabled": False})
     none_ran = daemon.run_check_once(now=T0 + timedelta(days=2))
     assert none_ran["status"] == "skipped"
-    assert calls == {"collect": 2, "archive": 2, "gc": 2}
+    assert calls == {"collect": 3, "archive": 2, "gc": 2}
 
 
 def test_daemon_lifespan_and_thread_wakeup_offline(
@@ -882,3 +890,67 @@ def test_windows_double_click_scripts_content_and_shortcut(tmp_path: Path) -> No
 
     r2 = subprocess.run(base_cmd, capture_output=True, timeout=30, check=False)
     assert r2.returncode == 0 and not lnk.exists()
+
+
+def test_auto_maintenance_persisted_true_is_respected_and_index_unchecked(
+    tmp_path: Path,
+) -> None:
+    from yggdrasil.ui.automation import UISettingsPatch, load_settings_file, save_settings_patch
+
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    # Simulate an existing user whose ui_settings.json already enabled maintenance.
+    (data_dir / "ui_settings.json").write_text(
+        json.dumps({"auto_collect_enabled": False, "auto_maintenance_enabled": True}),
+        encoding="utf-8",
+    )
+    app = create_app(data_dir=data_dir, sites_dir=tmp_path)
+    c = TestClient(app)
+    body = c.get("/api/settings").json()
+    assert body["auto_maintenance_enabled"] is True
+    assert body["auto_collect_enabled"] is False
+    # Unrelated settings patch must NOT clobber the user's manual opt-in.
+    save_settings_patch(data_dir, UISettingsPatch(check_interval_minutes=45))
+    assert load_settings_file(data_dir).auto_maintenance_enabled is True
+
+    html = Path("src/yggdrasil/ui/static/index.html").read_text(encoding="utf-8")
+    assert 'id="chk-auto-maint" checked' not in html and 'id="chk-auto-maint" />' in html
+
+
+def test_maintenance_endpoints_return_409_on_lock_and_daemon_skips(
+    env: dict[str, Path], caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from yggdrasil.storage.lock import maintenance_lock
+
+    data_dir = env["data_dir"]
+    app = create_app(data_dir=data_dir, sites_dir=env["sites_dir"])
+    c = TestClient(app)
+    daemon = app.state.auto_daemon
+
+    with maintenance_lock(data_dir):
+        # Read-only dry-run maintenance still succeeds without the lock.
+        assert c.post("/api/actions/gc", json={"dry_run": True}).status_code == 200
+        assert c.post("/api/actions/archive", json={"dry_run": True}).status_code == 200
+
+        # Real (non-dry-run) maintenance collides -> HTTP 409 with friendly Chinese detail.
+        r_gc = c.post("/api/actions/gc", json={"dry_run": False})
+        assert r_gc.status_code == 409
+        assert "数据目录正有其他存储维护任务在运行，请稍后再试" in r_gc.json()["detail"]
+        r_ar = c.post("/api/actions/archive", json={"dry_run": False})
+        assert r_ar.status_code == 409
+        assert "数据目录正有其他存储维护任务在运行，请稍后再试" in r_ar.json()["detail"]
+
+        # Background daemon with maintenance explicitly enabled logs and skips cleanly.
+        c.post("/api/settings", json={"auto_collect_enabled": False, "auto_maintenance_enabled": True})
+        with caplog.at_level(logging.WARNING, logger="yggdrasil.ui.automation"):
+            res = daemon.run_check_once(now=T0)
+        assert res["ran_maintenance"] is False and "跳过" in res["message"]
+        assert daemon.status_dict()["last_maintenance_at"] is None
+        assert daemon.status_dict()["last_auto_status"] == "ok"
+        assert any("撞锁跳过" in rec.getMessage() for rec in caplog.records)
+
+    # Once the lock is released, real GC succeeds again.
+    after = c.post("/api/actions/gc", json={"dry_run": False})
+    assert after.status_code == 200 and after.json()["ok"] is True

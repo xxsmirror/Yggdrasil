@@ -29,11 +29,13 @@ import os
 import sqlite3
 import uuid
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.storage.lock import maintenance_lock
 from yggdrasil.storage.manifest import (
     advance_watermark,
     append_batch,
@@ -437,6 +439,29 @@ class ArchiveReport:
 
 
 def run_storage_archive(
+    data_dir: str | Path,
+    policy: StoragePolicy | None = None,
+    *,
+    dry_run: bool = False,
+    now: datetime | None = None,
+    older_than_days: int | None = None,
+    schema_id: str | None = None,
+) -> ArchiveReport:
+    """Run cold archive under the cross-process maintenance lock (unless ``dry_run``)."""
+    root = Path(data_dir)
+    guard = maintenance_lock(root) if not dry_run else nullcontext()
+    with guard:
+        return _run_storage_archive_impl(
+            root,
+            policy,
+            dry_run=dry_run,
+            now=now,
+            older_than_days=older_than_days,
+            schema_id=schema_id,
+        )
+
+
+def _run_storage_archive_impl(
     data_dir: str | Path,
     policy: StoragePolicy | None = None,
     *,

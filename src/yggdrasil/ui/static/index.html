@@ -297,7 +297,7 @@
               <option value="120">每 2 小时</option>
             </select>
             <label class="auto-maint-label" title="每天最多自动执行一次归档历史数据与清理过期缓存">
-              <input type="checkbox" id="chk-auto-maint" checked /> 每日自动维护
+              <input type="checkbox" id="chk-auto-maint" /> 每日自动维护
             </label>
             <span id="auto-last-run">上次自动执行：—</span>
           </div>
@@ -489,7 +489,7 @@
       <h3>3. 顶栏「自动定时采集」开关怎么用？</h3>
       <ul>
         <li><strong>默认开启</strong>：后台启动约 1 分钟后做第一次自动检查，之后按你选的间隔（默认 30 分钟）自动采集到期站点，依靠时间桶去重，已抓过的周期不会重复抓；电脑关机错过的时间，开机后会自动补抓当前周期。</li>
-        <li><strong>每日自动维护</strong>：默认开启，每天最多自动跑一次「归档历史数据 + 清理过期缓存」（真执行，非预览），记录保存在本地配置文件中。</li>
+        <li><strong>每日自动维护</strong>：默认关闭（安全保护），由你确认后手动勾选开启。开启后每天最多自动跑一次「归档历史数据 + 清理过期缓存」（真执行，非预览），记录保存在本地配置文件中；若与手动维护或其他进程撞车，会自动跳过本次或提示「数据目录正有其他存储维护任务在运行，请稍后再试」，不会强行并发执行。</li>
         <li><strong>免命令行脚本</strong>：仓库 <code>scripts</code> 目录下双击 <code>start_ygg.bat</code> 可后台无黑框启动并自动开网页，<code>stop_ygg.bat</code> 一键停止后台，<code>toggle_autostart.bat</code> 一键开关开机自启。</li>
       </ul>
 

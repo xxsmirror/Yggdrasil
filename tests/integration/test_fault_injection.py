@@ -46,6 +46,7 @@ def _graph_env(tmp_path: Path, handler) -> tuple[GraphWorker, TaskStore, RecordS
         transport=httpx.MockTransport(handler),
         retry={"max_attempts": 1, "base_delay": 1.0},
         breaker={"threshold": 100},
+        sleeper=lambda _s: None,
     )
     worker = GraphWorker(
         task_store=task_store, artifact_store=artifact_store,

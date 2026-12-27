@@ -29,6 +29,7 @@ from yggdrasil.runtime.scheduler import run_loop as scheduler_run_loop
 from yggdrasil.runtime.scheduler import tick as scheduler_tick
 from yggdrasil.runtime.site_test import run_site_test
 from yggdrasil.storage.gc import collect_storage_stats, format_bytes, run_storage_gc
+from yggdrasil.storage.lock import MaintenanceLockError
 from yggdrasil.storage.policy import StoragePolicy
 from yggdrasil.storage.record_store import EventStore, RecordStore
 from yggdrasil.storage.task_store import TaskStore
@@ -553,6 +554,9 @@ def storage_archive(
             older_than_days=older_than_days,
             schema_id=schema,
         )
+    except MaintenanceLockError as exc:
+        typer.echo(f"storage archive 无法执行（维护任务冲突）：{exc}")
+        raise typer.Exit(code=1) from exc
     except Exception as exc:
         typer.echo(f"storage archive failed: {exc}")
         raise typer.Exit(code=1) from exc
@@ -593,6 +597,9 @@ def storage_rollup(
             dry_run=dry_run,
             schema_id=schema,
         )
+    except MaintenanceLockError as exc:
+        typer.echo(f"storage rollup 无法执行（维护任务冲突）：{exc}")
+        raise typer.Exit(code=1) from exc
     except Exception as exc:
         typer.echo(f"storage rollup failed: {exc}")
         raise typer.Exit(code=1) from exc
@@ -621,9 +628,13 @@ def storage_gc(
     ),
 ) -> None:
     """Run snapshot TTL/quota eviction and DB row TTL cleanup."""
-    report = run_storage_gc(
-        _state["data_dir"], StoragePolicy(), dry_run=dry_run
-    )
+    try:
+        report = run_storage_gc(
+            _state["data_dir"], StoragePolicy(), dry_run=dry_run
+        )
+    except MaintenanceLockError as exc:
+        typer.echo(f"storage gc 无法执行（维护任务冲突）：{exc}")
+        raise typer.Exit(code=1) from exc
     mode = "dry-run (nothing deleted)" if dry_run else "completed"
     typer.echo(f"storage gc {mode}:")
     typer.echo(

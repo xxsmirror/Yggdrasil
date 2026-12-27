@@ -1,9 +1,33 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 10C：Windows 零命令行后台静默守护 + 网页内嵌自动定时采集开关 + 双击即用脚本** — **DONE（代码与离线/隔离验证全绿，等待用户本机双击验收；未提交 Git）**。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已提交（`cbea42b`）；Slice 10A 已提交（`2a2cdc2`）；Slice 10B 已提交（`f1af546`）。Slice 10C 在保留全部历史 CLI 的前提下新增 UI 后台自动采集、健康/配置/优雅关停接口与三个双击 `.bat`，待用户双击体验确认后再授权 `git commit`。
-- Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+- Active Stage: **Patch v1.3.1：RetryPolicy 真实退避 + 自动维护默认关闭 + 跨进程存储维护锁** — **DONE（代码与全量离线验证全绿，等待用户验收；未提交 Git）**。前一阶段 Slice 10C（后台静默守护 + 双击脚本）已完成并包含在提交 `1d4c61a` 中。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Patch v1.3.1 为当前未提交工作树改动。
+- Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`（如 `.tmp_pytest`）。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+
+## Patch v1.3.1 Completion Record（真实退避 + 自动维护安全关闭 + 跨进程维护锁）
+- **1. `RetryPolicy` 默认真实退避（`src/yggdrasil/capabilities/retry.py`）**
+  - `self._sleeper: Sleeper = time.sleep if sleeper is None else sleeper`（模块级 `import time`），生产 429/5xx/网络抖动现在真实执行指数退避。
+  - `src/yggdrasil/testing.py` 原本已在 `_make_http_client`、`make_test_context`、`run_watch_once` 显式注入 `lambda _s: None`，无需改动；额外为 `tests/capabilities/_helpers.py`、`tests/integration/test_fault_injection.py` 的 HTTPClient 显式补注入 no-op sleeper。
+  - 新增测试（`tests/capabilities/test_retry.py` +3、`tests/test_testing_toolkit.py` +1）：默认构造 `_sleeper is time.sleep` 且经 patch 验证调用时长序列、`mock` sleeper 收到精确退避秒数（含 max_delay 截断）、`HTTPClient(sleeper=None)` 默认走 `time.sleep` 退避、`make_test_context` 在 503→200 重试下不真睡。
+- **2. 自动维护默认关闭（`src/yggdrasil/ui/`）**
+  - `UISettingsFile.auto_maintenance_enabled` 默认改为 `False`（`auto_collect_enabled=True` 不变）；已存在 `ui_settings.json` 手动设为 `true` 原样读取尊重、局部 patch 不覆写（有专测）。
+  - `static/index.html` 顶栏 `#chk-auto-maint` 移除硬编码 `checked` 属性，使用说明弹窗改为「默认关闭（安全保护），由你确认后手动勾选开启」及撞锁提示说明。
+- **3. 数据目录级跨进程维护锁（`src/yggdrasil/storage/lock.py` 新增，纯 stdlib）**
+  - `maintenance_lock(data_dir)` 上下文管理器：按目录进程内非阻塞 `threading.Lock`（键为 `root.resolve()`，互不相关的数据目录互不干扰）+ `<data_dir>/.maintenance.lock` 文件锁（确保文件 ≥1 字节；Windows `msvcrt.locking(LK_NBLCK, 1)` 且加/解锁前均 `os.lseek(fd, 0, SEEK_SET)`，POSIX `fcntl.flock(LOCK_EX|LOCK_NB)`）。进程退出/被杀由 OS 自动释放；**锁文件永不删除**避免 unlink 竞态。
+  - 撞锁立即（非阻塞）抛 `MaintenanceLockError`（默认中文消息 `数据目录正有其他存储维护任务在运行，请稍后再试`，常量 `LOCK_BUSY_MESSAGE`）。未真正获取锁时不会误调用解锁。
+  - `run_storage_archive` / `run_storage_rollup` / `run_storage_gc` 拆为薄公开包装 + 原实现 `_run_storage_*_impl`：仅 `dry_run=False` 进 `maintenance_lock`，`dry_run=True` 走 `nullcontext()` 免锁只读预演。原内部逻辑零改动。
+  - 撞锁处理：UI `app.py` 两个维护路由捕获返回 `HTTPException(409, detail=...)`（前端 `fetchJson` 已识别 `body.detail` 弹出友好提示）；`service.run_archive` 显式 `except MaintenanceLockError: raise` 不被宽泛 except 吞掉；`AutoCollectDaemon` 后台撞锁记 `logger.warning` 跳过（不执行后续 GC、**不更新 `last_maintenance_at`** 占当天名额，下周期可再试，进程不崩）；CLI `storage archive|rollup|gc` 捕获打印中文提示并 `typer.Exit(code=1)`（`storage gc` 原先无异常捕获已补齐）。
+- **4. 轻量导出红线（未破坏）**
+  - 新锁模块仅被 `archiver.py`/`rollup.py`/`gc.py`（以及上层 `cli.py`/`ui` 捕获异常类）引用；`storage/__init__.py`、`record_store.py`、`artifact_store.py`、`runtime/workers/_dispatch.py` 零改动且专测 AST + 新解释器子进程断言它们不 import `lock`/`pyarrow` 也不加载相关模块。
+  - `exporter/planner.py` 白名单未改，专测断言 `lock.py`/`gc.py` 不在 `plan_export(...).files`；`ygg-export` 黑盒子进程测试全绿。`sites/`、`contracts/`、`pyproject.toml`、`http.py` 零改动。
+- **5. 测试与验证**
+  - 新增 `tests/storage/test_maintenance_lock.py`（6 个用例函数，参数化后 7 项）：锁基础互斥/异常释放/跨目录独立、dry-run 免锁 vs 实跑抛锁错、同进程 8 线程并发 archive/GC 跨函数互斥（Event 门控零 sleep，全部非阻塞拒绝且不重叠）；**真实 `subprocess` 跨进程测试**（子进程持锁后主进程 `run_storage_archive`/`run_storage_gc`/`run_storage_rollup` 立即抛 `MaintenanceLockError` 且 CLI 非零退出，子进程正常 stdin 放行退出与 `proc.kill()` 崩溃两种模式下锁均释放并恢复归档/GC，每组约 0.7s）；导出白名单与最小存储轻量守卫。
+  - `tests/ui/test_ui_app.py` 更新 2 个默认设置断言并新增 2 个用例（持久化 `true` 保留与前端无默认 checked；持锁下 `/api/actions/gc|archive` 非 dry-run 返回 409 中文提示而 dry-run 200、后台守护撞锁记日志跳过不占名额、释放后恢复 200）。
+  - 已运行 `ygg docs sync --check`：`[ok]` 两份自动文档零漂移（CLI 命令签名未变）；`docs/ARCHITECTURE_MAP.md` 已增量更新（≤150 行）。
+  - `ruff check src sites tests` → **All checks passed!**
+  - 全量 `pytest -q`（Conda `Yggdrasil`、工作区 `.tmp_pytest` TEMP/`--basetemp`）→ **359 passed, 1 warning in 45.22s**（Slice 10C 基线 347 passed / 44.30s，净增 12 项且总耗时几乎不变，无测试因 `time.sleep` 变慢；唯一 warning 仍为 Starlette TestClient httpx 弃用提示）。
+  - 未执行 `git commit`，等待用户验收授权。
 
 ## Slice 10C Completion Record（后台自动定时守护 + 零命令行双击脚本）
 - **1. 本地配置与后台定时守护（`src/yggdrasil/ui/automation.py` 新增，零 FastAPI/uvicorn import）**

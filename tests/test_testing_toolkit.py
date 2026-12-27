@@ -152,3 +152,30 @@ def test_run_watch_once_diff_rounds_impersonate_and_snapshots(tmp_path: Path) ->
     assert r3.succeeded and len(r3.records) == 1 and r3.diff_count == 1
     assert len(r3.graph_tasks) == 1
     assert all(p.read_bytes() for p in r3.artifact_paths)
+
+
+def test_make_test_context_injects_explicit_noop_sleeper(tmp_path: Path) -> None:
+    import time
+
+    from yggdrasil.runtime.plugin_loader import load_manifest
+
+    sites = tmp_path / "sites"
+    _site_files(sites)
+    manifest = load_manifest(sites, "demo_testkit")
+    manifest = manifest.model_copy(
+        update={"capabilities": [*manifest.capabilities, "retry"]}
+    )
+
+    fake = FakeHTTPTransport()
+    url = "https://api.demo.test/flaky"
+    fake.add(url, "busy", status_code=503)
+    fake.add(url, {"ok": True})
+    ctx = make_test_context(manifest, sites_dir=sites, transport=fake)
+    client = ctx.http
+    assert client._retry_policy._sleeper is not time.sleep
+
+    t0 = time.perf_counter()
+    resp = client.get(url)
+    assert resp.status_code == 200 and len(fake.calls) == 2
+    assert time.perf_counter() - t0 < 1.0
+    assert ctx.retry["policy"]._sleeper is not time.sleep
