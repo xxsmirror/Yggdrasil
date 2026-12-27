@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from yggdrasil.capabilities.retry import NonRetryableError
@@ -23,6 +24,7 @@ from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.plugin import PluginResult, TaskSpec
 from yggdrasil.contracts.record import Record
 from yggdrasil.contracts.task import Task
+from yggdrasil.storage.artifact_store import ArtifactStore
 from yggdrasil.storage.record_store import EventStore, RecordStore
 from yggdrasil.storage.task_store import TaskStore
 
@@ -71,6 +73,103 @@ def execute_plugin(
     raise ContractViolationError(f"unsupported site mode: {mode!r}")
 
 
+def _artifact_target(artifact_store: ArtifactStore, storage_uri: str) -> Path | None:
+    """Resolve ``storage_uri`` safely inside ``artifact_store.root`` (or None)."""
+    if not storage_uri:
+        return None
+    rel = PurePosixPath(storage_uri)
+    if rel.is_absolute() or ".." in rel.parts:
+        return None
+    candidate = artifact_store.root.joinpath(*rel.parts)
+    try:
+        candidate.resolve().relative_to(artifact_store.root.resolve())
+    except ValueError:
+        return None
+    return candidate
+
+
+def persist_plugin_artifacts(
+    artifacts: list[Artifact],
+    *,
+    artifact_store: ArtifactStore,
+    task: Task,
+    event_store: EventStore,
+    now: datetime | None = None,
+) -> list[Artifact]:
+    """Ensure plugin-returned artifacts are stored on disk and emit audit events.
+
+    ``ctx.artifact_writer(...)`` writes bytes immediately and returns an
+    ``Artifact``; those files already exist and are verified here. An ``Artifact``
+    not yet on disk is written through ``artifact_store.save`` when raw bytes
+    are attached (``raw_bytes`` attribute); otherwise a warning ``custom`` event
+    records the missing payload instead of failing silently. Returns the list
+    of artifacts actually present on disk (deduplicated by ``artifact_id``).
+    """
+    ts = utc_now(now)
+    persisted: list[Artifact] = []
+    seen: set[str] = set()
+    for art in artifacts:
+        if art.artifact_id in seen:
+            continue
+        target = _artifact_target(artifact_store, art.storage_uri)
+        on_disk = target is not None and target.is_file()
+        current = art
+        if not on_disk:
+            raw = getattr(art, "raw_bytes", None)
+            if not isinstance(raw, (bytes, bytearray)):
+                raw = getattr(art, "_raw_bytes", None)
+            if isinstance(raw, (bytes, bytearray)):
+                current = artifact_store.save(
+                    artifact_id=art.artifact_id,
+                    site_id=art.site_id or task.site_id,
+                    task_id=art.task_id or task.task_id,
+                    data=bytes(raw),
+                    content_type=art.content_type,
+                    source_url=art.source_url,
+                    http_status=art.http_status,
+                    etag=art.etag,
+                    fetched_at=art.fetched_at,
+                )
+            else:
+                seen.add(art.artifact_id)
+                event_store.append(
+                    Event(
+                        event_id=new_id(),
+                        event_type="custom",
+                        severity="warning",
+                        site_id=task.site_id,
+                        task_id=task.task_id,
+                        message=(
+                            f"artifact {art.artifact_id!r} returned without raw bytes "
+                            "and missing from ArtifactStore"
+                        ),
+                        metadata={"artifact_id": art.artifact_id, "storage_uri": art.storage_uri},
+                        created_at=ts,
+                    )
+                )
+                continue
+        seen.add(art.artifact_id)
+        persisted.append(current)
+        event_store.append(
+            Event(
+                event_id=new_id(),
+                event_type="artifact_saved",
+                severity="info",
+                site_id=task.site_id,
+                task_id=task.task_id,
+                message=f"artifact saved: {current.storage_uri}",
+                metadata={
+                    "artifact_id": current.artifact_id,
+                    "storage_uri": current.storage_uri,
+                    "content_hash": current.content_hash,
+                    "byte_size": current.byte_size,
+                },
+                created_at=ts,
+            )
+        )
+    return persisted
+
+
 def persist_plugin_result(
     result: PluginResult,
     *,
@@ -79,6 +178,7 @@ def persist_plugin_result(
     record_store: RecordStore,
     event_store: EventStore,
     record_writer: Callable[[Record], None] | None = None,
+    artifact_store: ArtifactStore | None = None,
     now: datetime | None = None,
 ) -> None:
     """Persist every structured part of a :class:`PluginResult`.
@@ -88,11 +188,19 @@ def persist_plugin_result(
     ``next_tasks`` are converted into full :class:`Task` objects with
     ``parent_task_id`` set to the producing task and enqueued with
     ``dedupe_succeeded=True`` (natural graph-traversal dedup + loop prevention).
-    ``events`` are appended to the audit ledger. Artifacts are persisted by the
-    worker itself (it holds the raw bytes); this helper handles the structured
-    outputs.
+    ``events`` are appended to the audit ledger. When ``artifact_store`` is
+    supplied, non-empty ``result.artifacts`` are also persisted via
+    :func:`persist_plugin_artifacts`.
     """
     ts = utc_now(now)
+    if artifact_store is not None and result.artifacts:
+        persist_plugin_artifacts(
+            result.artifacts,
+            artifact_store=artifact_store,
+            task=task,
+            event_store=event_store,
+            now=ts,
+        )
     writer = record_writer or record_store.save
     for record in result.records:
         writer(record)

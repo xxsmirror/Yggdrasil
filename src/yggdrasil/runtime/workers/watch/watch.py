@@ -16,10 +16,12 @@ enqueues it — demonstrating cross-workshop dispatch purely through the
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.contracts.artifact import Artifact
 from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.plugin import TaskSpec
 from yggdrasil.contracts.record import Record
@@ -30,6 +32,7 @@ from yggdrasil.runtime.workers._dispatch import (
     execute_plugin,
     mark_failed_safe,
     new_id,
+    persist_plugin_artifacts,
     persist_plugin_result,
     utc_now,
 )
@@ -65,6 +68,7 @@ class WatchWorker:
         self._sleeper = sleeper
         self._lease_owner = lease_owner or f"watch-{new_id()}"
         self._lease_ttl = lease_ttl_seconds
+        self.last_artifacts: list[Artifact] = []
 
     def _save_with_diff(
         self,
@@ -120,19 +124,63 @@ class WatchWorker:
             )
 
 
-    def _process(self, task: Task, now: datetime) -> None:
+    def _artifact_writer_for(
+        self, task: Task, now: datetime, sink: list[Artifact]
+    ) -> Callable[..., Artifact]:
+        """Build the ``ctx.artifact_writer`` callback backed by ArtifactStore."""
+
+        def _write(
+            data: bytes,
+            *,
+            source_url: str | None = None,
+            content_type: str = "application/octet-stream",
+            site_id: str | None = None,
+            task_id: str | None = None,
+            http_status: int | None = None,
+            etag: str | None = None,
+            fetched_at: datetime | None = None,
+            ext: str = "",
+            artifact_id: str | None = None,
+        ) -> Artifact:
+            saved = self._artifact_store.save(
+                artifact_id=artifact_id or new_id(),
+                site_id=site_id or task.site_id,
+                task_id=task_id or task.task_id,
+                data=data,
+                content_type=content_type or "application/octet-stream",
+                source_url=source_url,
+                http_status=http_status,
+                etag=etag,
+                fetched_at=fetched_at or now,
+                ext=ext,
+            )
+            sink.append(saved)
+            return saved
+
+        return _write
+
+    def _process(
+        self,
+        task: Task,
+        now: datetime,
+        *,
+        fixed_now: datetime | None = None,
+    ) -> None:
         """Execute one claimed watch task end-to-end with diff-aware saving."""
+        writer_saved: list[Artifact] = []
         manifest, plugin, ctx = load_and_assemble(
             self._sites_dir,
             task.site_id,
+            artifact_writer=self._artifact_writer_for(task, now, writer_saved),
             http_client=self._http_client,
             clock=self._clock,
             sleeper=self._sleeper,
         )
+        lite_artifact: Artifact | None = None
         if manifest.mode == "lite":
             resp = ctx.http.get(task.target_url or "")  # type: ignore[union-attr]
             raw = resp.content
-            artifact = self._artifact_store.save(
+            lite_artifact = self._artifact_store.save(
                 artifact_id=new_id(),
                 site_id=task.site_id,
                 task_id=task.task_id,
@@ -149,7 +197,7 @@ class WatchWorker:
                 ctx=ctx,
                 parser=plugin["parser"],
                 connector=plugin["connector"],
-                artifact=artifact,
+                artifact=lite_artifact,
                 raw_bytes=raw,
             )
         else:
@@ -173,7 +221,27 @@ class WatchWorker:
             record_writer=_record_writer,
             now=now,
         )
-        self._task_store.mark_succeeded(task.task_id, self._lease_owner, now=now)
+        merged: dict[str, Artifact] = {}
+        for art in [*writer_saved, *result.artifacts]:
+            merged.setdefault(art.artifact_id, art)
+        plugin_artifacts = persist_plugin_artifacts(
+            list(merged.values()),
+            artifact_store=self._artifact_store,
+            task=task,
+            event_store=self._event_store,
+            now=now,
+        )
+        self.last_artifacts = (
+            ([lite_artifact] if lite_artifact is not None else []) + plugin_artifacts
+        )
+
+        if self._clock is not None:
+            done_at = utc_now(self._clock())
+        elif fixed_now is not None:
+            done_at = fixed_now
+        else:
+            done_at = utc_now(None)
+        self._task_store.mark_succeeded(task.task_id, self._lease_owner, now=done_at)
 
     def run_once(self, now: datetime | None = None) -> Task | None:
         """Claim and process a single watch task (or return ``None`` when idle)."""
@@ -183,8 +251,9 @@ class WatchWorker:
         )
         if task is None:
             return None
+        fixed_now = utc_now(now) if now is not None else None
         try:
-            self._process(task, ts)
+            self._process(task, ts, fixed_now=fixed_now)
         except Exception as exc:  # noqa: BLE001 - classified & recorded below
             mark_failed_safe(self._task_store, task, self._lease_owner, exc, now=ts)
         return task

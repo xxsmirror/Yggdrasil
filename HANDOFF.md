@@ -1,8 +1,8 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 7：Worker 线程池并发（`ygg run --concurrency N`）与跨线程同站限速共享** — **DONE — awaiting user confirmation to commit.**
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已完成实现与全量验证，待确认后提交。
+- Active Stage: **Slice 8：底座通用性封坑与 AI 零读源码开发接口固化** — **DONE — awaiting user confirmation to commit.**
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
 - Slice 0 (Stage 2): **DONE — committed.**
 - Slice 1 (storage layer): **DONE — committed.**
 - Slice 2 (capabilities + plugin_loader): **DONE — committed.**
@@ -12,6 +12,37 @@
 - Patch v1.0.1 (根系可靠性加固): **DONE — committed & tagged v1.0.1.**
 - Slice 6A (v1.1 前半程: TLS 指纹 / Cookie 传递 / Media 统一流式网络 + 插件松绑 + AST 清晰化): **DONE — committed & tagged v1.1.0.**
 - Slice 6B (v1.1 收官: Scheduler + `ygg site new` + `docs/PLUGIN_API.md`): **DONE — committed & tagged v1.1.0.**
+- Slice 7 (Worker 线程池并发 `--concurrency` + 跨线程同站限速共享): **DONE — committed (`6ab7ce6`).**
+
+## Slice 8 Completion Record（底座通用性封坑与 AI 零读源码接口固化）
+- **1. 站点级代理策略 `proxy_mode`**
+  - `contracts/plugin.py`：`SiteManifest` 新增可选 `proxy_mode: Literal["inherit", "direct"] = "inherit"`（纯 additive，既有 manifest 向后兼容；非法值拒绝加载）。
+  - `capabilities/http.py`：`HTTPClient` 新增 `proxy_mode` 参数（默认 `"inherit"`）与只读属性 `.proxy_mode`。`direct` 时：`self._mounts = {}`（忽略 `YGG_HTTP_PROXY`/`YGG_HTTPS_PROXY` 及显式代理参数），`httpx.Client(..., trust_env=False)`（不读系统 `HTTP_PROXY`/`HTTPS_PROXY`）；curl_cffi 路径（`request`/`stream_get` 的 `impersonate`）传 `proxies={"http": "", "https": "", "all": ""}`，令 libcurl `CURLOPT_PROXY=""` 真正关闭其自读的环境代理。`inherit` 无显式代理挂载时 impersonate 调用签名零变化（兼容严格签名的旧 fake）。
+  - `runtime/plugin_loader.py`：`build_capability_context` 构建 `HTTPClient` 时传入 `proxy_mode=manifest.proxy_mode`。
+  - `sites/douban_rank/manifest.yaml`：补充 `proxy_mode: direct` 示范（`capabilities` 等其余字段未动）。
+  - 附带加固：`plugin_loader` 将站点加载为合成包 `_ygg_site_<site_id>`，支持 `connector.py` 通过标准相对导入（`from .rank import ...`、`from . import _common`）拆分 action 子模块（母仓与 `ygg-export` 导出包均可用；每次加载清理旧子模块缓存避免跨 tmp 目录串扰，不污染 `sys.path`）。
+- **2. Watch 原始快照自动落盘 + 时间戳修正**
+  - `runtime/workers/_dispatch.py`：新增 `persist_plugin_artifacts(artifacts, *, artifact_store, task, event_store, now=None)` —— 已落盘文件校验、附带原始字节缺失时经 `ArtifactStore.save` 写入、缺失字节时写 `warning` 级 `custom` 事件不静默、按 `artifact_id` 去重发 `artifact_saved` 审计事件并返回落盘 `Artifact` 列表；`persist_plugin_result` 新增可选 `artifact_store` 参数（不传时行为与旧版完全一致，GraphWorker / 导出包零回归）。
+  - `workers/watch/watch.py`：`load_and_assemble` 注入基于 `ArtifactStore.save` 的 `ctx.artifact_writer` 回调（仅当 manifest 声明 `artifact_writer` 时暴露给 `ctx`，保留门控）；插件返回后自动对 `writer_saved + result.artifacts` 合并去重落盘，并维护 `self.last_artifacts`（lite 模式含自身抓取的原始 artifact）。`ctx.artifact_writer` 调用瞬间即落盘原始字节，故 full 模式解析为 0 条或后续解析抛异常也不丢原始现场。
+  - 时间戳修正：`mark_succeeded` 使用完成时刻（有注入 `clock` 时取 `clock()`；无 `clock` 且显式传 `now` 时用固定 `now` 保持确定性测试；默认取完成时真实 UTC `now`），不再复用任务启动前旧 `now`。
+- **3. 单站即时体检 `ygg site test`**
+  - 新增 `src/yggdrasil/runtime/site_test.py`（纯 Python、无 Typer 耦合，供未来 `ygg ui` 直接调用）：`run_site_test(...) -> SiteTestReport` 与 `resolve_action_target(...)`。
+  - 执行状态全部放在临时目录内的隔离 `TaskStore`/`RecordStore`/`EventStore`（`TemporaryDirectory`，结束关闭连接并清理），正式 `data_dir` 下的 `tasks.db`/`records.db`/`events.db` 完全不被打开或创建；幂等键带 UUID，不受时间桶去重限制、同一时刻可重复执行。
+  - 默认 action 取显式参数 → `schedules[0].action` → `export.entry_action`；匹配 schedule 时带入其 `target_url`/`params`/`worker`；按真实 `manifest.proxy_mode`、限速与能力门控运行对应 Worker。原始快照存入标准 `<data_dir>/artifacts`，`--save-debug` 额外写 `<data_dir>/debug/*.json`。
+  - `runtime/cli.py`：注册 `ygg site test <site_id> [action] [--action/-a ACTION] [--save-debug]`（位置参数与 `--action` 均支持；usage 显示 `[action]`），打印状态/耗时/记录总数/前 5 条摘要（`entity_key`/`title`/关键指标）/快照路径/debug 路径，失败退出码 1。
+- **4. 官方离线测试工具包与 AST 审计**
+  - 新增 `src/yggdrasil/testing.py`：`FakeResponse`（支持 bytes/str/dict/list，`.content/.text/.json()/.iter_content`）、`FakeHTTPTransport`（FIFO `.add`/`.queue`、未命中 404、`.calls`/`.requests` 记录含 `proxies`/`impersonate`；同时实现 `.request`/`.get` 支持 curl_cffi impersonate 路径与 `.handle_request` 支持直接作 httpx transport）、`make_test_context(...)`（真实 `GatedCapabilityContext` + 能力门控，默认 no-op sleeper 与内存 `artifact_writer`）、`run_watch_once(...) -> WatchRunResult`（复用同一 `tmp_path` 跨轮保留差分库，每次关闭 SQLite 连接，返回 `succeeded`/`records`/`all_records`/`diff_count`/`graph_tasks`/`artifacts`/`artifact_paths`/`http`）。
+  - `tests/architecture/_linter.py`：`sites/*/tests/` 映射为独立 `site_tests` 层（放行 `yggdrasil.testing`、`pytest`、`httpx`、运行时模块）；`yggdrasil.testing` 加入 `contracts`/`capabilities`/`storage`/`runtime`/`sites` 的禁止列表；顺带把 `mod in forbidden` 精确匹配升级为包前缀匹配（堵上 `from yggdrasil.storage.task_store import ...` 子模块绕过漏洞）。
+- **5. 文档与 README**
+  - `docs/PLUGIN_API.md` 重写为 213 行（≤220 行）：平台目录 + action 子文件规范与轻路由示例、`manifest.yaml` 全字段（含 `proxy_mode`/`schedules`/`capabilities`）、`ctx` 能力与 `HTTPResponse` 解析注意点、`Record`/`Artifact`（`ctx.artifact_writer` + `PluginResult.artifacts`）标准构造、可直接复制的 `yggdrasil.testing` 测试模板（含 `impersonate="chrome"` 与三轮差分断言）、精确 AST 放行/禁止边界表、拆包边界说明。
+  - `README.md`：补充 `ygg site test`、`proxy_mode`、Watch 快照落盘与 `yggdrasil.testing` 简介。
+- **测试与全量验证（Conda env `Yggdrasil`）**
+  - 新增测试文件：`tests/capabilities/test_http_proxy_mode.py`、`tests/runtime/test_watch_artifacts_and_time.py`、`tests/runtime/test_site_test.py`、`tests/test_testing_toolkit.py`；更新 `tests/architecture/test_import_boundaries.py`。覆盖 direct 绕过 httpx/系统/curl_cffi 代理、Watch `PluginResult.artifacts` 落盘与事件去重、时钟步进完成时间、site test 隔离/去重豁免/CLI 三种参数形式与 `--save-debug`/失败退出码、多文件相对导入跨目录刷新、`FakeHTTPTransport` 双路径与差分三轮断言、AST testing 边界与子模块前缀拦截。
+  - `ruff check src sites tests` → **All checks passed!**
+  - `pytest -q` → **247 passed in ~23.5s**（含 `tests/architecture/` AST 审计与 `tests/export/` 黑盒冒烟）。
+    注：本沙箱环境下 Windows 系统临时目录 `C:\Users\14836\AppData\Local\Temp\pytest-of-14836` 及仓库 `.pytest_cache` 存在 ACL 拒绝访问（属环境权限遗留，非代码问题）；全量验证使用 `TEMP`/`TMP`/`TMPDIR` 指向工作区可写目录并加 `-p no:cacheprovider --basetemp=<可写目录>` 执行通过（验证后已清理该临时目录）。正常终端下直接 `pytest -q` 即可。
+  - CLI 冒烟：`ygg --help`、`ygg site test --help`（usage 为 `ygg site test [OPTIONS] {site_id} [action]`）正常。
+- Scope respected：改动均在允许清单内（manifest 契约位于 `contracts/plugin.py`；单站辅助模块为 `runtime/site_test.py`；未改 `storage/`、`graph`/`media` worker、`exporter/`、`docs/rules/`）；未执行 Git 提交。
 
 ## Patch v1.0.1 Completion Record
 - `pyproject.toml` — version bumped to `1.0.1`; all dependency constraints tightened with upper bounds (e.g., `pydantic>=2.5,<3`, `httpx>=0.27,<1`).

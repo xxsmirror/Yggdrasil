@@ -14,7 +14,7 @@ This module MUST NOT import ``playwright`` / ``browser`` or ``storage``
 from __future__ import annotations
 
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -162,7 +162,11 @@ class HTTPClient:
         clock: Clock | None = None,
         sleeper: Sleeper | None = None,
         impersonate_transport: Any | None = None,
+        proxy_mode: Literal["inherit", "direct"] = "inherit",
     ) -> None:
+        if proxy_mode not in ("inherit", "direct"):
+            raise ValueError(f"invalid proxy_mode {proxy_mode!r}: expected 'inherit' or 'direct'")
+        self._proxy_mode: Literal["inherit", "direct"] = proxy_mode
         self._rate_limiter = RateLimiter(
             requests_per_minute, max_concurrency, clock=clock, sleeper=sleeper
         )
@@ -170,7 +174,9 @@ class HTTPClient:
             **(retry or {}), sleeper=sleeper, clock=clock
         )
         self._breaker = CircuitBreaker(**(breaker or {}), clock=clock, sleeper=sleeper)
-        self._mounts = proxy_mounts(http_proxy=http_proxy, https_proxy=https_proxy)
+        self._mounts = (
+            {} if proxy_mode == "direct" else proxy_mounts(http_proxy=http_proxy, https_proxy=https_proxy)
+        )
         self._credentials = credentials or CredentialProvider()
         self._clock = clock or utc_now
         self._sleeper = sleeper
@@ -178,12 +184,34 @@ class HTTPClient:
         self._owns_client = transport is None
         self._client = self._build_client(transport)
 
+    @property
+    def proxy_mode(self) -> Literal["inherit", "direct"]:
+        """Effective proxy policy: ``inherit`` (env/global) or ``direct`` (no proxy)."""
+        return self._proxy_mode
+
+    def _curl_proxy_kwargs(self) -> dict[str, Any]:
+        """Proxy kwargs for ``curl_cffi`` requests honouring ``proxy_mode``.
+
+        libcurl reads environment proxies on its own unless ``CURLOPT_PROXY``
+        is explicitly set to ``""``; ``proxies={"all": ""}`` triggers exactly
+        that in curl_cffi's option builder (``proxy_set=True`` with empty URL).
+        """
+        if self._proxy_mode == "direct":
+            return {"proxies": {"http": "", "https": "", "all": ""}}
+        if self._mounts:
+            proxies = {
+                prefix.rstrip(":/"): url for prefix, url in self._mounts.items()
+            }
+            return {"proxies": proxies}
+        return {}
+
     def _build_client(self, transport: Any | None) -> Any:
         httpx = _lazy_httpx()
+        trust_env = self._proxy_mode != "direct"
         if transport is not None:
-            return httpx.Client(transport=transport)
+            return httpx.Client(transport=transport, trust_env=trust_env)
         mounts = httpx_proxy_mounts(self._mounts)
-        return httpx.Client(mounts=mounts or None)
+        return httpx.Client(mounts=mounts or None, trust_env=trust_env)
 
     def close(self) -> None:
         """Release the underlying httpx client (no-op for injected transports)."""
@@ -384,6 +412,7 @@ class HTTPClient:
                 params=params,
                 timeout=timeout,
                 impersonate=impersonate,
+                **self._curl_proxy_kwargs(),
             )
         except Exception:
             self._breaker.record_result(status=None)
@@ -464,6 +493,7 @@ class HTTPClient:
             impersonate=impersonate,
             timeout=timeout,
             stream=True,
+            **self._curl_proxy_kwargs(),
         )
         status = int(response.status_code)
         raw_headers = (

@@ -37,6 +37,7 @@ pip install -e ".[http,excel,dev]"
 ```powershell
 ygg site list                              # 列出所有合法站点插件
 ygg site new <site_id> --mode lite --worker graph   # 脚手架新建站点插件
+ygg site test douban_rank --save-debug     # 单站即时体检（不写正式任务队列、不受时间桶去重）
 ygg enqueue <site_id> --worker graph --action fetch_page --url https://example.test/start
 ygg schedule run --once                    # 定时发条派单（无状态，可 cron / 循环）
 ygg run --worker graph --max-tasks 50      # 跑一个 worker（watch | graph | media）
@@ -60,7 +61,7 @@ ygg site new <site_id> --mode <lite|full> --worker <graph|watch|media> [--force]
 
 也可在 `sites/<site_id>/` 下手动创建：
 
-- `manifest.yaml`：声明 `site_id`、`mode`（lite/full）、`workers`、`capabilities`、
+- `manifest.yaml`：声明 `site_id`、`mode`（lite/full）、可选 `proxy_mode`（`inherit` 默认 / `direct` 强制直连，忽略全局与系统代理环境变量，国内站与海外站同池并发互不干扰）、`workers`、`capabilities`、
   `rate_limit`、`export`（入口 worker/action/sink）、可选 `schedules`（定时发条）。
 - `parser.py`：lite 模式解析已采集的 artifact（`parse(artifact, raw_bytes) -> PluginResult`）。
 - `connector.py`（full 模式）：通过注入的 `ctx` 自行采集（`run(task, ctx) -> PluginResult`）。
@@ -68,9 +69,17 @@ ygg site new <site_id> --mode <lite|full> --worker <graph|watch|media> [--force]
 所有网络 / 浏览器 / 代理访问都必须走运行时注入的 `CapabilityContext`（`ctx`），
 严禁在站点里直接 import `httpx` / `sqlite3` / `subprocess` 等（AST 审计会拦截）。
 
-> 给 AI 窗口的“上下文压缩速查单”：`docs/PLUGIN_API.md` 覆盖新建命令、目录结构、
-> manifest 全字段、`ctx` 全部能力、`PluginResult`、AST 禁令与 lite/full 示例，
-> 一次写对无需读底层源码。
+`ygg site test <site_id> [action] [--action ACTION] [--save-debug]` 按真实 manifest 立即执行一次采集体检，
+打印耗时、记录总数、前 5 条摘要与原始快照路径；也可在 Python 中直接调用
+`yggdrasil.runtime.site_test.run_site_test(...)`（供未来 `ygg ui` 复用）。
+
+`full` 站点声明 `artifact_writer` 能力后，可用 `art = ctx.artifact_writer(resp.content, ...)` 保存原始
+HTML/JSON 快照并放入 `PluginResult(artifacts=[art], records=...)`：`WatchWorker` 会自动确保
+`PluginResult.artifacts` 全部经 `ArtifactStore` 落盘（即使解析为 0 条也不丢原始现场）。
+
+> 给 AI 窗口的“零读源码开发速查单”：`docs/PLUGIN_API.md`（≤220 行）覆盖按平台建目录 + 按 action 拆
+> 子文件（`connector.py` 轻路由 + `rank.py` + `_common.py` 相对导入）、manifest 全字段（含 `proxy_mode`）、
+> `Record`/`Artifact` 标准构造、可直接复制的 `yggdrasil.testing` 离线测试模板与精确 AST 放行/禁止边界。
 
 ### 4. 商业拆包交付（`ygg-export`）
 
@@ -103,9 +112,10 @@ ruff check src tests
 pytest -q
 ```
 
-测试全离线：`httpx.MockTransport` 提供 fixtures、`tmp_path` 存放 SQLite、
-显式 UTC `now` 控制时间，零真实网络、零 `time.sleep()`。`tests/architecture/`
-是纯 stdlib AST 导入边界审计，`tests/export/` 是脱离母仓的黑盒冒烟测试。
+测试全离线：站点测试推荐直接使用官方离线工具包 `yggdrasil.testing`
+（`FakeResponse`、`FakeHTTPTransport`、`make_test_context`、`run_watch_once`），
+在 `sites/<site_id>/tests/` 内直接导入（AST 审计放行测试目录、禁止生产代码引用 `yggdrasil.testing`）。
+`tests/architecture/` 是纯 stdlib AST 导入边界审计，`tests/export/` 是脱离母仓的黑盒冒烟测试。
 
 ## 设计约束
 

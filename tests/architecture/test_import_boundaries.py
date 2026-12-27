@@ -145,3 +145,40 @@ def test_temporary_violating_code_is_caught(tmp_path: Path) -> None:
     assert "sqlite3" in messages
     assert "httpx" in messages
     assert "urllib.request" in messages
+
+
+def test_site_tests_may_import_yggdrasil_testing() -> None:
+    """``sites/<site_id>/tests/*.py`` is a test-only zone allowing testing helpers."""
+    src = (
+        "from yggdrasil.testing import (\n"
+        "    FakeResponse, FakeHTTPTransport, make_test_context, run_watch_once,\n"
+        ")\n"
+    )
+    assert _scan(src, "site_tests", rel="sites/demo/tests/test_demo.py") == []
+    real_test = REPO_ROOT / "sites" / "douban_rank" / "tests" / "test_douban_rank.py"
+    assert real_test.is_file()
+    # Existing site tests import httpx / runtime internals freely without violations.
+    from tests.architecture._linter import scan_file
+
+    assert scan_file(real_test) == []
+
+
+def test_production_and_core_layers_must_not_import_yggdrasil_testing() -> None:
+    for layer in ("contracts", "capabilities", "storage", "runtime", "sites"):
+        v = _scan(
+            "import yggdrasil.testing\nfrom yggdrasil.testing import FakeHTTPTransport\n",
+            layer,
+            rel=f"src/yggdrasil/{layer}/sample.py" if layer != "sites" else "sites/demo/connector.py",
+        )
+        assert len(v) == 2, f"{layer} must reject yggdrasil.testing imports: {v}"
+        assert all("yggdrasil.testing" in item.message for item in v)
+
+
+def test_submodule_imports_of_forbidden_packages_are_caught() -> None:
+    """Prefix matching closes the ``from yggdrasil.storage.task_store import ...`` loophole."""
+    v = _scan(
+        "from yggdrasil.storage.task_store import TaskStore\n",
+        "sites",
+        rel="sites/demo/connector.py",
+    )
+    assert len(v) == 1

@@ -1,155 +1,213 @@
-# PLUGIN_API — 网站插件开发速查单（AI 上下文压缩版）
+# PLUGIN_API — 网站插件开发唯一速查单（AI 零读源码版）
 
-> 给新 AI 窗口的 1 份速查单：只读本文件即可一次写对网站插件，无需读底层源码。
-> Yggdrasil 是本地优先的模块化网页采集基础设施；一个网站 = `sites/<site_id>/` 一个目录。
+> 只读本文件即可完成站点插件的设计、编写、离线测试、单站体检与商业拆包，无需阅读核心源码。
+> Yggdrasil 是本地优先的模块化采集底座；**按平台建目录，平台内部按 `action` 扩展**。
 
-## 1. 新建插件（CLI 脚手架）
+## 1. 常用命令
 
 ```powershell
 ygg site new <site_id> --mode <lite|full> --worker <graph|watch|media> [--force]
+ygg site list
+ygg site test <site_id> [action] [--action ACTION] [--save-debug]
+ygg schedule run --once
+ygg run --worker <watch|graph|media> [-c 4] [--once | --max-tasks 50]
+ygg status
+ygg-export <site_id> --out ./deliver/<site> --sink csv|excel|markdown|jsonl --worker <watch|graph|media> [--overwrite] [--plan-only]
 ```
 
-- `site_id` 仅允许 `[a-zA-Z0-9_-]+`，拒绝路径穿越（`../`、斜杠）。
-- 生成 `manifest.yaml` + `parser.py`（lite）或 `connector.py`（full）+ 离线单测骨架 `tests/test_<site_id>.py`。
-- `--force` 覆盖已存在目录。
+- `site_id` 仅允许 `[a-zA-Z0-9_-]+`（拒绝路径穿越）；全局参数 `--data-dir` / `--sites-dir`。
+- `ygg site test` 是单站即时体检：
+  - **不写入正式 `tasks` 队列**（也不污染正式 records/events 库）、不受定时时间桶去重限制，同一秒可连跑多次。
+  - 严格按该站点真实 `manifest.yaml`（含 `proxy_mode`、限速、能力门控）执行。
+  - `action` 默认取显式参数 → `schedules[0].action` → `export.entry_action`；匹配 schedule 时自动带入其 `target_url` / `params`。
+  - 终端打印耗时、状态、记录总数、前 5 条摘要（`entity_key`/`title`/指标）及落盘原始快照路径；`--save-debug` 额外把完整 JSON 报告写到 `<data_dir>/debug/`。失败退出码为 1。
+  - 纯 Python 入口（供未来 `ygg ui` 直接复用）：`from yggdrasil.runtime.site_test import run_site_test`，返回 `SiteTestReport`。
 
-## 2. 目录结构（lite vs full）
+## 2. 目录结构与长期扩展规范（平台 vs action）
 
-```
+一个**平台/网站**一个目录（如 `sites/douban/`、`sites/bilibili/`），**不要**给每个榜单或子接口单独建平台目录。
+平台内新增业务线（如豆瓣图书榜、豆瓣电影榜）时新增 `action` 与子模块文件：
+
+```text
 sites/<site_id>/
-  manifest.yaml     # 必填：声明元数据与能力
-  parser.py         # lite 必填：parse(artifact, raw_bytes) -> PluginResult
-  connector.py      # full 必填：run(task, ctx) -> PluginResult（full 不生成多余 parser.py）
-  schema.py         # 可选：数据 schema 常量
-  tests/test_<site_id>.py   # 离线单测骨架
+  manifest.yaml     # 必填：元数据、proxy_mode、能力声明、限速、export、schedules
+  connector.py      # full 必填：轻路由入口 run(task, ctx) -> PluginResult（只按 action 分发，不写具体业务）
+  parser.py         # lite 必填：parse(artifact, raw_bytes) -> PluginResult；full 不需要
+  rank.py           # 某个 action 的实现子模块（可多个：book.py / movie.py / search.py）
+  _common.py        # 可选：站点内共享的私有解析、签名、字段清洗辅助（下划线前缀表示内部模块）
+  schema.py         # 可选：schema_id 等常量
+  tests/test_<site_id>.py   # 离线单测（pytest 自动发现）
 ```
 
-- **lite**：只解析已采集好的 artifact（`Artifact` + 原始字节），适合纯静态 HTML。
-- **full**：通过注入的 `ctx` 自行发起采集（网络/浏览器/代理），适合动态页 / 需登录站点。
+- **轻路由示例（`connector.py`）**：
+  ```python
+  from . import book, movie
+
+  def run(task, ctx):
+      if task.action == "poll_book":
+          return book.run(task, ctx)
+      if task.action == "poll_movie":
+          return movie.run(task, ctx)
+      raise ValueError(f"unsupported action: {task.action}")
+  ```
+- **同站子模块之间必须用相对导入**：`from .rank import run`、`from . import _common`（loader 已将站点目录加载为独立包，相对导入在母仓与 `ygg-export` 拆包内都有效）。禁止 `import sites.xxx` 或裸 `import rank`（跨站同名冲突）。
+- **lite vs full**：`lite` 由 worker 先拉 `task.target_url` 并存 Artifact，再调 `parser.parse(artifact, raw_bytes)`；`full` 直接调 `connector.run(task, ctx)` 自行采集（`parser.py` 可省略）。`connector`/`parser` 只返回 `PluginResult` 数据信封，不直接写库。
 
 ## 3. `manifest.yaml` 完整字段
 
 ```yaml
-site_id: mysite            # 必填，标识符段
-name: My Site              # 必填
-version: "1.0"             # 必填
-mode: lite                 # 必填，lite | full
-workers: [graph]           # 必填，非空数组；该站点用到的 worker
-capabilities: [http]       # 声明用到的能力（未声明访问会报错）
-external_bins: []          # 外部二进制（如 yt-dlp）
-rate_limit:                # 必填，站点级限流
-  requests_per_minute: 30
-  max_concurrency: 2
-default_sinks: [json]      # 默认导出槽
-export:                    # 拆包交付配置
-  entry_worker: graph      # 入口 worker
-  entry_action: poll       # 入口 action
-  default_sink: json       # 默认 sink
-  extra_assets: []         # 额外随包资产
-schedules: []              # 可选，定时发条规则（见下）
+site_id: douban              # 必填，必须与目录名一致
+name: Douban                 # 必填
+version: "1.0"               # 必填
+mode: full                   # 必填，lite | full
+proxy_mode: direct           # 可选，inherit（默认）| direct（见下）
+workers: [watch]             # 必填，非空数组（watch | graph | media）
+capabilities: [http, artifact_writer]  # 声明用到的能力；未声明访问抛 CapabilityNotDeclaredError
+external_bins: []            # 外部二进制声明（如 yt-dlp，站点代码不直接 subprocess）
+rate_limit:                  # 必填，站点级限速与并发上限
+  requests_per_minute: 6
+  max_concurrency: 1
+default_sinks: [json]        # 默认导出槽
+export:                      # 必填，商业拆包与默认入口配置
+  entry_worker: watch
+  entry_action: poll_book
+  default_sink: json
+  extra_assets: []           # 随包额外资产相对路径
+schedules:                   # 可选，默认 []；无状态定时发条规则
+  - action: poll_book        # 自定义 action 名（对应 connector 路由）
+    worker: watch            # watch | graph | media
+    interval_seconds: 86400  # >= 10 秒；幂等键 sched:{site_id}:{action}:{int(now)//interval}
+    target_url: "https://book.douban.com/chart"   # 可选
+    params: {board: book_chart}                  # 可选，轻量参数（勿塞大段 HTML）
+    priority: 50             # 0..100，越小越优先
+    enabled: true            # false 则调度器跳过
 ```
 
-### `schedules[]` 定时发条（可选，默认空）
+- **`proxy_mode` 代理策略**：
+  - `"inherit"`（默认）：沿用全局 `YGG_HTTP_PROXY` / `YGG_HTTPS_PROXY`（及 httpx 环境代理机制）。
+  - `"direct"`：**强制直连**。httpx 路径 `trust_env=False` 且忽略代理挂载；curl_cffi `impersonate` 路径传空代理关闭 libcurl 环境代理；也不再继承系统 `HTTP_PROXY`/`HTTPS_PROXY`。豆瓣 / B站 / 微信读书等国内站设 `direct` 即可与走代理的海外站 `-c N` 同池并发互不干扰。
 
-```yaml
-schedules:
-  - action: poll            # 站点自定义 action 名
-    worker: graph           # watch | graph | media
-    interval_seconds: 60    # 必须 >= 10
-    target_url: https://...  # 可选
-    params: {}              # 可选
-    priority: 50            # 0..100，越小越优先
-    enabled: true           # false 则跳过
-```
+## 4. `ctx` 能力与返回值
 
-调度器无状态：以 `bucket = int(now) // interval_seconds` 生成幂等键
-`sched:{site_id}:{action}:{bucket}`，同一周期重启十次也不重复派单，跨周期自动派新单。
-
-## 4. `ctx` 全部可用能力（仅 manifest 声明的可访问）
-
-| 能力 | 签名 / 说明 |
+| 能力名 | 用法签名与要点 |
 | --- | --- |
-| `ctx.http` | `HTTPClient`：`get(url, headers=, cookies=, params=, timeout=, impersonate=)`；`request(method, url, ...)`；`stream_get(url, headers=, cookies=, impersonate=, chunk_size=)`。`impersonate="chrome"` 走 curl_cffi TLS 指纹。返回 `HTTPResponse(url,status_code,headers,content,etag,content_type)`。 |
-| `ctx.browser` | `BrowserCapability`：`open_page(url)`→`BrowserPage`；页对象 `.html/.title/.url/.responses`、`.wait_for_selector(sel)`、`.click(sel)`、`.type_text(sel,text)`、`.export_cookies()->dict`、`.set_cookies(dict)`、`.close()`。 |
-| `ctx.proxy` | `sanitize_headers(headers)` 脱敏敏感头。 |
-| `ctx.rate_limit` | `RateLimiter(requests_per_minute, max_concurrency)` 令牌桶 + 并发信号量。 |
-| `ctx.retry` | `{"policy": RetryPolicy, "breaker": CircuitBreaker}` 指数退避 + 熔断。 |
-| `ctx.auth` | `CredentialProvider`：`auth_headers()`、`cookies()`，仅从 env / 注入读取。 |
-| `ctx.artifact_writer` | `artifact_writer(data: bytes, **)` 回调写 artifact（运行时注入）。 |
+| `http` | `ctx.http.get(url, headers=, cookies=, params=, timeout=, impersonate=)`；`ctx.http.request(method, url, content=..., ...)`；`ctx.http.stream_get(url, ...)` 返回 `.iter_chunks(n)`。`impersonate="chrome"` 走 curl_cffi TLS 指纹。返回 `HTTPResponse`：`.status_code`、`.content: bytes`、`.headers`、`.url`、`.etag`、`.content_type`（**无 `.text`/`.json()` 解析方法**；JSON 用 `json.loads(resp.content)`，HTML 用 `resp.content.decode("utf-8", errors="ignore")`）。 |
+| `artifact_writer` | `ctx.artifact_writer(data: bytes, source_url=, content_type=, http_status=, etag=) -> Artifact`：立即把原始字节写入 `ArtifactStore` 并返回完整元数据 `Artifact`。full 模式保存原始快照首选。 |
+| `browser` | `ctx.browser.open_page(url)` → 页面对象 `.html/.title/.url/.responses`、`.wait_for_selector(sel)`、`.click(sel)`、`.type_text(sel, text)`、`.export_cookies()`、`.set_cookies(dict)`、`.close()`（`render(...)` 可一键渲染并自动关闭）。 |
+| `auth` | `CredentialProvider`：`.auth_headers()`、`.cookies()`，仅从 env 或注入配置读取。 |
+| `proxy` | `sanitize_headers(headers)` → 脱敏后的响应头 dict（`Authorization`/`Cookie` 等打码）。 |
+| `rate_limit` / `retry` | `RateLimiter` 令牌桶 / `{"policy": RetryPolicy, "breaker": CircuitBreaker}`（HTTP 客户端内部已自动应用，一般无需手动调用）。 |
 
-未声明的能力访问抛 `CapabilityNotDeclaredError`。
+未声明的能力被访问时抛 `CapabilityNotDeclaredError`；密钥、Cookie、代理地址绝不写进代码或 `manifest.yaml`。
 
-## 5. `PluginResult` 返回结构（纯数据，无副作用）
-
-```python
-from yggdrasil.contracts.plugin import PluginResult
-PluginResult(
-    artifacts=[...],   # list[Artifact]
-    records=[...],     # list[Record]
-    next_tasks=[...],  # list[TaskSpec] -> worker 转成 Task（带 parent_task_id 防环）
-    events=[...],      # list[EventSpec]
-)
-```
-
-## 6. AST 禁令与纯计算放行清单
-
-- **严禁 import**：`httpx`/`curl_cffi`/`requests`/`urllib.request`/`aiohttp`、`playwright`/`selenium`、`sqlite3`、`subprocess`，以及 `yggdrasil.capabilities/storage/runtime/exporter` 和其它站点目录。
-- **放行（纯内存 stdlib）**：`hashlib`/`hmac`/`base64`/`re`/`json`/`urllib.parse`/`datetime`/`collections`/`math`。
-- 所有网络 / 浏览器 / 代理 / 外二进制访问必须走运行时注入的 `ctx`。
-- `tests/architecture/` AST 审计会拦截违规 import。
-
-## 7. 商业拆包交付（`ygg-export`）
-
-```powershell
-ygg-export <site_id> --out ./deliver/<site> --sink csv|excel|markdown|jsonl --worker <watch|graph|media> [--overwrite] [--plan-only]
-```
-
-只拷贝该站点所需的最小核心模块，绝不夹带未声明能力 / 未用 worker / 其他站点 / 敏感数据。
-
-## 8. 核心代码示例
-
-**lite（解析静态 artifact）**
+## 5. `Record`、`Artifact` 与 `PluginResult` 标准构造
 
 ```python
+import hashlib, json, uuid
+from datetime import UTC, datetime
 from yggdrasil.contracts.plugin import PluginResult
-
-def parse(artifact, raw_bytes):
-    import re, hashlib
-    text = raw_bytes.decode("utf-8", errors="ignore")
-    title = re.search(r"<title>(.*?)</title>", text, re.S)
-    return PluginResult(
-        records=[{
-            "site_id": artifact.site_id, "task_id": artifact.task_id,
-            "artifact_id": artifact.artifact_id, "schema_id": "docs.article",
-            "schema_version": "1.0", "entity_key": artifact.artifact_id,
-            "content_hash": hashlib.sha256(raw_bytes).hexdigest(),
-            "data": {"title": title.group(1).strip() if title else ""},
-        }],
-    )
-```
-
-**full（经 ctx 自行采集）**
-
-```python
-from yggdrasil.contracts.plugin import PluginResult
+from yggdrasil.contracts.record import Record
 
 def run(task, ctx):
-    resp = ctx.http.get(task.target_url, params=task.params)
+    resp = ctx.http.get(task.target_url, impersonate="chrome")
+    # 1) Artifact：推荐直接用 artifact_writer 拿标准元数据（自动算 sha256/大小/相对 storage_uri）
+    art = ctx.artifact_writer(
+        resp.content, source_url=resp.url,
+        content_type=resp.content_type or "application/json", http_status=resp.status_code,
+    ) if resp.content else None   # 能力需声明 artifact_writer；不声明则不要访问 ctx.artifact_writer
+    items = json.loads(resp.content.decode("utf-8")).get("items", [])
+    now = datetime.now(UTC)
+    records = []
+    for rank, item in enumerate(items, 1):
+        data = {"rank": rank, "title": item["title"], "url": item.get("url"), "metric_value": item.get("score")}
+        records.append(Record(
+            record_id=uuid.uuid4().hex,
+            site_id=task.site_id,
+            task_id=task.task_id,
+            artifact_id=art.artifact_id if art else None,
+            schema_id="rank.item", schema_version="1.0",
+            entity_key=f"{task.site_id}:{item['id']}",       # 站点内稳定业务主键（去重/diff 依据）
+            content_hash=hashlib.sha256(                     # 必须 64 位 sha256 hex（对规范化 data）
+                json.dumps(data, sort_keys=True, ensure_ascii=False).encode("utf-8")
+            ).hexdigest(),
+            data=data, extracted_at=now,
+        ))
     return PluginResult(
-        records=[{
-            "site_id": task.site_id, "task_id": task.task_id,
-            "schema_id": "docs.page", "schema_version": "1.0",
-            "entity_key": resp.url, "content_hash": "",
-            "data": {"url": resp.url, "status": resp.status_code},
-        }],
+        artifacts=[art] if art else [],   # list[Artifact]：原始快照元数据
+        records=records,                  # list[Record]：结构化业务记录
+        next_tasks=[],                    # 可选 list[TaskSpec]：worker 自动补 parent_task_id 并去重入队
+        events=[],                        # 可选 list[EventSpec]：审计事件（不触发调度）
     )
 ```
 
-## 9. 日常运行
+- **`PluginResult.artifacts` 落盘保证**：`WatchWorker` 在插件返回后自动确保 `result.artifacts` 非空时全部通过 `ArtifactStore` 落盘（幂等去重、发 `artifact_saved` 事件）。`ctx.artifact_writer` 在调用瞬间就完成原始字节写盘，因此 **full 模式即使解析出 0 条、或抓取后解析抛异常，原始 HTML/JSON 现场也已经保存在磁盘上**，不会丢现场。不要把原始字节塞 `params` 或手造无字节对应的 `storage_uri`。
+- **`Record` 字段约束**：`content_hash` 必须正好 64 字符；`data` 为可 JSON 序列化的 dict；`task_id`/`site_id` 取自 `task`。`TaskSpec` 字段：`site_id, worker_type, action, target_url?, params={}, idempotency_key, priority=50`。
+- **`WatchWorker` 差分语义**（离线断言基准）：查 `RecordStore.latest(site_id, entity_key)`：首次见到或 `content_hash` 变化 → 写记录 + `diff_detected` 事件（非首次变化额外派生 1 条 `graph` 任务）；hash 未变 → 静默跳过、不写库不派单。
 
-```powershell
-ygg site list                              # 列出合法插件
-ygg schedule run --once                    # 定时发条派单（无状态，可 cron / 循环）
-ygg run --worker graph --max-tasks 50      # 执行 worker 消费任务
-ygg status                                 # 任务统计 / 记录数 / 最近事件
+## 6. 离线测试模板（`yggdrasil.testing` 直接复制改写）
+
+放在 `sites/<site_id>/tests/test_<site_id>.py`。所有 HTTP（普通 httpx 与 `impersonate="chrome"`）都走内存脚本响应，零真实网络、零真实 `time.sleep()`：
+
+```python
+from pathlib import Path
+import pytest
+from yggdrasil.contracts.errors import CapabilityNotDeclaredError
+from yggdrasil.testing import FakeHTTPTransport, make_test_context, run_watch_once
+
+SITES_ROOT = Path(__file__).resolve().parents[2]
+SITE_ID = "demo_rank"   # 改成你的站点目录名
+URL = "https://example.com/api/rank"
+
+def _page(score: int) -> bytes:
+    return f'{{"items": [{{"id": "1", "title": "Item A", "score": {score}}}]}}'.encode("utf-8")
+
+def test_direct_connector_impersonate_and_gating():
+    fake = FakeHTTPTransport()
+    fake.add(URL, _page(90), content_type="application/json")   # body 传 dict 会自动转 JSON 字节
+    ctx = make_test_context(SITE_ID, sites_dir=SITES_ROOT, transport=fake)  # 也可传 manifest 对象
+    # 直调你的 connector.run(task, ctx) 可做单测；ctx 仍严格执行 manifest 能力门控
+    with pytest.raises(CapabilityNotDeclaredError):
+        _ = ctx.browser   # 若 manifest 声明了 browser 则换成其他未声明能力名
+
+def test_watch_diff_and_artifacts(tmp_path: Path):
+    # 前置：站点 connector 内调用 ctx.artifact_writer 保存原始字节并放进 PluginResult.artifacts
+    fake = FakeHTTPTransport()
+    # FakeHTTPTransport 按 URL FIFO 消费队列，多轮测试每轮前要重新 .add 一次对应响应
+    fake.add(URL, _page(90), content_type="application/json")
+    r1 = run_watch_once(SITE_ID, tmp_path=tmp_path, sites_dir=SITES_ROOT, transport=fake)
+    assert r1.succeeded and r1.diff_count == 1 and len(r1.records) == 1
+    assert r1.artifact_paths and r1.artifact_paths[0].read_bytes() == _page(90)  # 原始快照已落盘
+    assert fake.calls[0]["impersonate"] == "chrome"   # 断言走了 TLS 指纹请求
+    # r1.http.calls / fake.calls 也可断言 headers / params / proxies（direct 时 proxies 为空串映射）
+
+    # 复用同一 tmp_path 会保留 WatchWorker 差分历史；连接在每次返回前已关闭（Windows 无锁文件残留）
+    fake.add(URL, _page(90), content_type="application/json")
+    r2 = run_watch_once(SITE_ID, tmp_path=tmp_path, sites_dir=SITES_ROOT, transport=fake)
+    assert r2.succeeded and r2.diff_count == 0 and r2.records == [] and r2.graph_tasks == []
+
+    fake.add(URL, _page(95), content_type="application/json")
+    r3 = run_watch_once(SITE_ID, tmp_path=tmp_path, sites_dir=SITES_ROOT, transport=fake)
+    assert r3.succeeded and r3.diff_count == 1 and len(r3.graph_tasks) == 1
 ```
+
+工具包速记：
+- `FakeResponse(content, status_code=200, headers=, content_type=)`：支持 `bytes/str/dict/list`，含 `.content`、`.text`、`.json()`、`.iter_content(n)`。
+- `FakeHTTPTransport()`：`.add(url, body, status_code=200, headers=, content_type=)`（别名 `.queue`）；未命中 URL 返回 404；`.calls`（别名 `.requests`）记录每次请求参数；同时兼容 `impersonate` 路径与 httpx 路径。
+- `make_test_context(manifest_or_site_id, sites_dir="sites", transport=None, http_client=None, artifact_writer=None)`：返回真实 `GatedCapabilityContext`；默认 no-op sleeper 与限速参数，`artifact_writer` 默认用内存实现，不连网不睡真实时间。
+- `run_watch_once(site_id, *, tmp_path, sites_dir="sites", action=None, target_url=None, params=None, transport=None, http_client=None, now=None)` → `WatchRunResult`（字段：`succeeded`、`task`、`records` 本轮落库记录、`all_records`、`diff_count` 本轮新增 diff 事件数、`graph_tasks` 本轮派生 graph 任务、`artifact_paths`）。
+
+## 7. AST 审计放行 / 禁止清单（精确边界，不用猜）
+
+审计由 `tests/architecture/` 对 `src/` 与 `sites/` 全量执行：
+
+| 代码位置 | 放行 import | 严格禁止 import |
+| --- | --- | --- |
+| 生产插件代码（`sites/<site_id>/` 下，**排除 `tests/`**） | 纯内存/解析 stdlib（`hashlib`、`hmac`、`base64`、`re`、`json`、`urllib.parse`、`datetime`、`collections`、`math`、`uuid`、`html.parser` 等，以及非 IO 的 stdlib）、`pydantic`、`yggdrasil.contracts.*`、**同站相对导入**（`from .rank import ...`） | 网络与外部 IO：`httpx`、`curl_cffi`、`requests`、`aiohttp`、`urllib.request`、`playwright`、`selenium`、`sqlite3`、`subprocess`；内部高层包：`yggdrasil.capabilities`、`yggdrasil.storage`、`yggdrasil.runtime`、`yggdrasil.exporter`、**`yggdrasil.testing`**（含各自子模块）；其他站点目录及 `sites.*` 绝对导入 |
+| 站点离线测试（`sites/<site_id>/tests/*.py`） | 上述全部 + **`yggdrasil.testing`**、`pytest`、`httpx`（构造测试请求需要时），以及测试辅助用的 `yggdrasil.capabilities` / `yggdrasil.runtime.plugin_loader` 等 | 无额外内部包限制（但不跑生产审计）；测试仍须全离线，默认 `pytest -q` 不连外网 |
+| 核心层（`contracts` / `capabilities` / `storage` / `runtime`） | 各自层白名单（见 `docs/rules/10-architecture.md`） | 全部核心层均禁止 import **`yggdrasil.testing`**；`runtime` 另禁 `yggdrasil.exporter` 与静态 `sites` 导入；watch/graph/media 三个 Worker 子包互不 import |
+
+> 注意：所有跨目录子模块引用若写成 `from yggdrasil.storage.task_store import ...` 这类带子模块路径的形式也会被前缀匹配拦截。
+
+## 8. 拆包交付边界
+
+`ygg-export` 只拷贝：最小 `contracts` + 核心 `storage`/`runtime`（含 `_dispatch.py` 与目标 Worker）、`manifest.capabilities` 声明的能力模块、以及 `sites/<site_id>/` 内非黑名单文件（自动带上 `rank.py`/`_common.py` 等子模块，排除 `tests/`、`__pycache__`、`.env`、`*.db`）。因为相对导入不依赖仓库根路径，按第 2 节拆分的子文件在独立交付包内可直接运行。

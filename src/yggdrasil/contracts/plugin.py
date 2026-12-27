@@ -65,6 +65,7 @@ class SiteManifest(BaseModel):
     default_sinks: list[str] = Field(default_factory=list)
     export: ExportConfig
     schedules: list[ScheduleSpec] = Field(default_factory=list)
+    proxy_mode: Literal["inherit", "direct"] = "inherit"
 
     @field_validator("capabilities")
     @classmethod

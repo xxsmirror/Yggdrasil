@@ -34,6 +34,9 @@ SITES_FORBIDDEN: frozenset[str] = frozenset(
 )
 
 # Internal yggdrasil subpackages each layer MUST NOT import.
+# ``yggdrasil.testing`` is an offline test-only helper: site tests under
+# ``sites/<site_id>/tests/`` (layer ``site_tests``) may import it freely, while
+# production code in every other layer must never depend on it.
 FORBIDDEN_YGG: dict[str, frozenset[str]] = {
     "contracts": frozenset(
         {
@@ -41,6 +44,7 @@ FORBIDDEN_YGG: dict[str, frozenset[str]] = {
             "yggdrasil.storage",
             "yggdrasil.runtime",
             "yggdrasil.exporter",
+            "yggdrasil.testing",
         }
     ),
     "capabilities": frozenset(
@@ -48,6 +52,7 @@ FORBIDDEN_YGG: dict[str, frozenset[str]] = {
             "yggdrasil.storage",
             "yggdrasil.runtime",
             "yggdrasil.exporter",
+            "yggdrasil.testing",
         }
     ),
     "storage": frozenset(
@@ -55,17 +60,20 @@ FORBIDDEN_YGG: dict[str, frozenset[str]] = {
             "yggdrasil.capabilities",
             "yggdrasil.runtime",
             "yggdrasil.exporter",
+            "yggdrasil.testing",
         }
     ),
-    "runtime": frozenset({"yggdrasil.exporter"}),
+    "runtime": frozenset({"yggdrasil.exporter", "yggdrasil.testing"}),
     "sites": frozenset(
         {
             "yggdrasil.capabilities",
             "yggdrasil.storage",
             "yggdrasil.runtime",
             "yggdrasil.exporter",
+            "yggdrasil.testing",
         }
     ),
+    "site_tests": frozenset(),
 }
 
 WORKERS = frozenset({"watch", "graph", "media"})
@@ -96,7 +104,9 @@ def _layer_for_rel(rel: str) -> str | None:
         return "runtime"
     if rel.startswith("src/yggdrasil/exporter/"):
         return "exporter"
-    if rel.startswith("sites/") and "/tests/" not in rel:
+    if rel.startswith("sites/") and "/tests/" in rel:
+        return "site_tests"
+    if rel.startswith("sites/"):
         return "sites"
     return None
 
@@ -139,7 +149,7 @@ def scan_source(source: str, layer: str, rel: str = "<string>") -> list[Violatio
         # --- Internal yggdrasil imports ---
         if root == "yggdrasil":
             forbidden = FORBIDDEN_YGG.get(layer, frozenset())
-            if mod in forbidden:
+            if any(mod == pkg or mod.startswith(f"{pkg}.") for pkg in forbidden):
                 violations.append(
                     Violation(rel, lineno, f"{layer} must not import {mod}")
                 )

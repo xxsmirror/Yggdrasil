@@ -1,0 +1,28 @@
+site_id: douban_rank
+name: Douban Rank
+version: "1.0"
+mode: full
+proxy_mode: direct
+workers: [watch]
+capabilities: [http, rate_limit, retry]
+external_bins: []
+rate_limit:
+  requests_per_minute: 6
+  max_concurrency: 1
+default_sinks: [json]
+export:
+  entry_worker: watch
+  entry_action: poll_book
+  default_sink: json
+  extra_assets: []
+schedules:
+  - action: "poll_book"
+    worker: watch
+    interval_seconds: 86400
+    target_url: "https://book.douban.com/chart"
+    params: {"board": "book_chart"}
+  - action: "poll_movie"
+    worker: watch
+    interval_seconds: 86400
+    target_url: "https://movie.douban.com/chart"
+    params: {"board": "movie_chart"}

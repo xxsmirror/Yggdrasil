@@ -2,6 +2,7 @@
 
 Subcommands:
 * ``ygg site list``      — scan ``--sites-dir`` and list valid site plugins.
+* ``ygg site test ...``  — run one site action in isolation (bypasses the task queue).
 * ``ygg enqueue ...``    — enqueue a work order into the task ledger.
 * ``ygg run ...``        — run a worker (watch|graph|media) consuming tasks.
 * ``ygg status``         — show task stats, record count, and recent events.
@@ -16,6 +17,7 @@ import os
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -24,6 +26,7 @@ from yggdrasil.runtime.plugin_loader import _validate_site_id, load_manifest
 from yggdrasil.runtime.runner import run_worker_pool
 from yggdrasil.runtime.scheduler import run_loop as scheduler_run_loop
 from yggdrasil.runtime.scheduler import tick as scheduler_tick
+from yggdrasil.runtime.site_test import run_site_test
 from yggdrasil.storage.record_store import EventStore, RecordStore
 from yggdrasil.storage.task_store import TaskStore
 
@@ -217,6 +220,65 @@ def site_new(
         encoding="utf-8",
     )
     typer.echo(f"scaffolded {mode} site {site_id!r} at {base}")
+
+
+def _record_brief(rec: Any) -> str:
+    """One-line ``entity_key`` / ``title`` / key-metric summary for ``site test``."""
+    data = rec.data if isinstance(rec.data, dict) else {}
+    title = data.get("title") or data.get("name") or "-"
+    parts = []
+    if data.get("rank") is not None:
+        parts.append(f"rank={data['rank']}")
+    if "metric_value" in data:
+        name = data.get("metric_name")
+        parts.append(f"{name}={data['metric_value']}" if name else f"metric={data['metric_value']}")
+    if data.get("score") is not None:
+        parts.append(f"score={data['score']}")
+    metric_text = ", ".join(parts) if parts else "-"
+    return f"entity_key={rec.entity_key} | title={title} | {metric_text}"
+
+
+@site_app.command("test")
+def site_test(
+    site_id: str = typer.Argument(..., help="Target site plugin id."),
+    action_pos: str | None = typer.Argument(
+        None, metavar="action", help="Action name (shorthand for --action).",
+    ),
+    action: str | None = typer.Option(None, "--action", "-a", help="Site-defined action name."),
+    save_debug: bool = typer.Option(False, "--save-debug", help="Write a JSON debug report."),
+) -> None:
+    """Test one site action immediately without touching the production task queue."""
+    try:
+        report = run_site_test(
+            site_id,
+            action=action or action_pos,
+            save_debug=save_debug,
+            sites_dir=_state["sites_dir"],
+            data_dir=_state["data_dir"],
+        )
+    except Exception as exc:
+        typer.echo(f"site test error: {type(exc).__name__}: {exc}")
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(
+        f"site={report.site_id} action={report.action} worker={report.worker_type} "
+        f"proxy_mode={report.proxy_mode} status={report.status} "
+        f"elapsed={report.elapsed_seconds:.3f}s"
+    )
+    typer.echo(f"records: {len(report.records)}")
+    if report.records:
+        typer.echo("sample records (up to 5):")
+        for idx, rec in enumerate(report.records[:5], start=1):
+            typer.echo(f"  {idx}. {_record_brief(rec)}")
+    if report.artifact_paths:
+        typer.echo("raw snapshots:")
+        for path in report.artifact_paths:
+            typer.echo(f"  {path}")
+    if report.debug_path is not None:
+        typer.echo(f"debug report: {report.debug_path}")
+    if not report.ok:
+        typer.echo(f"site test failed: {report.error or report.status}")
+        raise typer.Exit(code=1)
 
 
 @app.command()

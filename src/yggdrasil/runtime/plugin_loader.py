@@ -12,8 +12,10 @@ instances (and an externally injected ``artifact_writer`` callback) into a
 
 from __future__ import annotations
 
+import importlib.machinery
 import importlib.util
 import re
+import sys
 import threading
 from collections.abc import Callable
 from contextvars import ContextVar, Token
@@ -173,15 +175,51 @@ def load_manifest(sites_dir: str | Path, site_id: str) -> SiteManifest:
         raise SitePluginError(f"invalid manifest for {site_id!r}: {exc}") from exc
 
 
-def _load_module(path: Path, site_id: str, module_name: str) -> Any:
-    """Dynamically load a site submodule from ``path`` via importlib."""
+def _site_package_name(site_id: str) -> str:
+    return f"_ygg_site_{site_id}"
+
+
+def _ensure_site_package(base: Path, site_id: str) -> str:
+    """Register a synthetic package rooted at ``sites/<site_id>/``.
+
+    Loading ``connector.py`` / ``parser.py`` inside this package lets plugins
+    split actions across sibling files and use standard relative imports
+    (``from .rank import ...``, ``from . import _common``) without touching
+    ``sys.path`` or colliding with other sites' modules.
+    """
+    pkg_name = _site_package_name(site_id)
+    resolved = str(base.resolve())
+    pkg = sys.modules.get(pkg_name)
+    if pkg is None:
+        spec = importlib.machinery.ModuleSpec(pkg_name, loader=None, is_package=True)
+        pkg = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = pkg
+    pkg.__path__ = [resolved]  # type: ignore[attr-defined]
+    pkg.__package__ = pkg_name
+    return pkg_name
+
+
+def _load_module(path: Path, site_id: str, module_name: str, *, base: Path | None = None) -> Any:
+    """Dynamically load a site submodule from ``path`` via importlib.
+
+    When ``base`` (the site directory) is given, ``module_name`` is loaded as a
+    submodule of the site's synthetic package so relative imports resolve.
+    """
     if not path.is_file():
         raise SitePluginError(f"required module {path} not found for site {site_id!r}")
+    if base is not None:
+        pkg_name = _ensure_site_package(base, site_id)
+        module_name = f"{pkg_name}.{path.stem}"
     spec = importlib.util.spec_from_file_location(module_name, path)
     if spec is None or spec.loader is None:
         raise SitePluginError(f"cannot load module spec for {path}")
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)  # type: ignore[union-attr]
+    sys.modules[module_name] = module
+    try:
+        spec.loader.exec_module(module)  # type: ignore[union-attr]
+    except Exception:
+        sys.modules.pop(module_name, None)
+        raise
     return module
 
 
@@ -200,12 +238,18 @@ def load_plugin(
     manifest = load_manifest(sites_dir, site_id)
     base = Path(sites_dir) / site_id
 
+    # Evict cached submodules from any earlier load of this site_id (e.g. tests
+    # pointing at different tmp directories) so sibling imports stay fresh.
+    prefix = f"{_site_package_name(site_id)}."
+    for cached in [k for k in sys.modules if k.startswith(prefix)]:
+        sys.modules.pop(cached, None)
+
     # parser.py is required for `lite` sites; for `full` sites it is optional
     # (the connector is the entry point), so a full plugin no longer needs a
     # throwaway empty parser shell.
     parser: Any | None = None
     if (base / PARSER_NAME).is_file():
-        parser = _load_module(base / PARSER_NAME, site_id, f"_site_{site_id}_parser")
+        parser = _load_module(base / PARSER_NAME, site_id, f"_site_{site_id}_parser", base=base)
     elif manifest.mode != "full":
         raise SitePluginError(
             f"parser.py is required for lite site {site_id!r} but was not found"
@@ -214,7 +258,7 @@ def load_plugin(
     need_connector = manifest.mode == "full" if require_connector is None else require_connector
     connector: Any | None = None
     if need_connector:
-        connector = _load_module(base / CONNECTOR_NAME, site_id, f"_site_{site_id}_connector")
+        connector = _load_module(base / CONNECTOR_NAME, site_id, f"_site_{site_id}_connector", base=base)
     return {"manifest": manifest, "parser": parser, "connector": connector}
 
 
@@ -260,6 +304,7 @@ def build_capability_context(
             max_concurrency=rate.max_concurrency,
             clock=clock,
             sleeper=sleeper,
+            proxy_mode=manifest.proxy_mode,
         )
         if limiters is not None:
             _bind_shared_limiters(client, limiters)
