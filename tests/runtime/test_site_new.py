@@ -34,6 +34,9 @@ def test_site_new_lite_generates_loadable_plugin(tmp_path: Path) -> None:
     assert plugin["parser"] is not None
     assert plugin["connector"] is None
 
+    generated_test = (base / "tests" / "test_mysite.py").read_text(encoding="utf-8")
+    assert "test_lite_has_parser" in generated_test
+
 
 def test_site_new_full_generates_loadable_plugin(tmp_path: Path) -> None:
     sites = tmp_path / "sites"
@@ -50,6 +53,10 @@ def test_site_new_full_generates_loadable_plugin(tmp_path: Path) -> None:
     assert plugin["manifest"].mode == "full"
     assert plugin["connector"] is not None
     assert plugin["parser"] is None
+
+    generated_test = (base / "tests" / "test_fullsite.py").read_text(encoding="utf-8")
+    assert "test_full_has_no_parser" in generated_test
+    assert "test_lite_has_parser" not in generated_test
 
 
 def test_generated_plugins_pass_ast_boundary(tmp_path: Path) -> None:

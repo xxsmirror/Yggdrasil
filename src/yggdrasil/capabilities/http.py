@@ -324,13 +324,15 @@ class HTTPClient:
         self._rate_limiter.acquire()
         try:
             if impersonate is not None:
-                attempt = lambda: self._attempt_impersonated(
-                    method, url, merged_headers, dict(cookies or {}), content, params, timeout, impersonate
-                )
+                def attempt() -> HTTPResponse:
+                    return self._attempt_impersonated(
+                        method, url, merged_headers, dict(cookies or {}), content, params, timeout, impersonate
+                    )
             else:
-                attempt = lambda: self._attempt(
-                    method, url, merged_headers, content, params, timeout
-                )
+                def attempt() -> HTTPResponse:
+                    return self._attempt(
+                        method, url, merged_headers, content, params, timeout
+                    )
             return self._retry_policy.execute(attempt, retryable=self._is_retryable)
         finally:
             self._rate_limiter.release()

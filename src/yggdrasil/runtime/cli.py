@@ -172,6 +172,20 @@ def site_new(
             encoding="utf-8",
         )
 
+    parser_test = (
+        [
+            "def test_lite_has_parser(site_id: str) -> None:",
+            "    plugin = load_plugin(SITES_DIR.parent, site_id)",
+            '    assert plugin["parser"] is not None',
+        ]
+        if mode == "lite"
+        else [
+            "def test_full_has_no_parser(site_id: str) -> None:",
+            "    plugin = load_plugin(SITES_DIR.parent, site_id)",
+            '    assert plugin["parser"] is None',
+        ]
+    )
+
     (base / "tests").mkdir(parents=True, exist_ok=True)
     (base / "tests" / f"test_{site_id}.py").write_text(
         "\n".join(
@@ -199,9 +213,7 @@ def site_new(
                 "    assert plugin[\"manifest\"].site_id == site_id",
                 "",
                 "",
-                "def test_lite_has_parser(site_id: str) -> None:",
-                "    plugin = load_plugin(SITES_DIR.parent, site_id)",
-                "    assert plugin[\"parser\"] is not None",
+                *parser_test,
                 "",
                 "",
                 "def test_no_forbidden_imports(site_id: str) -> None:",
