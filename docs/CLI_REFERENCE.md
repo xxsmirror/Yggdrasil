@@ -18,7 +18,7 @@ Yggdrasil — local-first modular web data acquisition infrastructure.
 | [`site`](#ygg-site) | Inspect and scaffold site plugins. |
 | [`status`](#ygg-status) | Show task status stats, total records, and the last 5 events. |
 | [`storage`](#ygg-storage) | Storage stats and lifecycle GC. |
-| [`ui`](#ygg-ui) | Start the lightweight local web console (requires optional dependency group [ui]). |
+| [`ui`](#ygg-ui) | Start the local web console with built-in scheduled collection (needs [ui]). |
 
 **选项（Options）**
 
@@ -209,7 +209,7 @@ Print disk usage, SQLite table rows, and record distributions per layer.
 
 ### `ygg ui`
 
-Start the lightweight local web console (requires optional dependency group [ui]).
+Start the local web console with built-in scheduled collection (needs [ui]).
 
 **选项（Options）**
 

@@ -139,7 +139,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_scheduled_
 
 迁机后如需定时采集，在新机器仓库根目录重新运行一次 `install_scheduled_task.ps1` 即可（脚本使用当前用户交互式令牌运行，无需保存密码，且能访问当前会话的 `127.0.0.1` 本地代理）。
 
-## 5. 本地网页控制台与桌面一键启动（`[ui]`）
+## 5. 本地网页控制台：双击即用、自动定时采集与桌面启动（`[ui]`）
 
 安装（已装 `.[all]` 则默认包含）：
 
@@ -147,21 +147,27 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_scheduled_
 python -m pip install -e ".[ui]"
 ```
 
-三种启动方式（默认地址均为 `http://127.0.0.1:8765`）：
+### 推荐：Windows 零命令行双击方式
 
-1. **CLI 直接启动**：`ygg ui`（或 `python -m yggdrasil ui`），启动约 1 秒后自动用默认浏览器打开页面；可选 `--host`（默认 `127.0.0.1`）、`--port`、`--no-browser`。
-2. **PowerShell 脚本启动**：`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch_ui.ps1`（支持 `-Port 8765`、`-NoBrowser`）。脚本自动定位 Conda `Yggdrasil` 环境 `python.exe`（含无预激活终端下的注册表 PATH 回退），读取 `.env` 并在未配置代理时默认使用 `http://127.0.0.1:7897`，切换工作目录到仓库根目录后前台运行。
-3. **桌面快捷方式双击启动**（指向 `launch_ui.ps1` 并带 `-NoExit` 保留窗口，方便看日志与停止服务）：
+直接双击 `scripts/` 下三个 `.bat`（内部调用同目录 `ui_background.ps1`，均自动定位 Conda `Yggdrasil` 环境的 `pythonw.exe`，无需预激活 Conda）：
 
-```powershell
-# 创建桌面快捷方式「Yggdrasil 控制台.lnk」（先加 -WhatIf 可预演不落盘）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1
+1. **`start_ygg.bat`（启动并打开网页）**：先探测 `http://127.0.0.1:8765/api/health`，已在运行就直接打开浏览器；否则用 `pythonw.exe -m yggdrasil ui --no-browser` 无黑框启动，stdout/stderr 重定向到 `.ygg_data/logs/ui.log`，健康检查就绪后自动开浏览器。
+2. **`stop_ygg.bat`（一键停止后台）**：优先 `POST http://127.0.0.1:8765/api/system/shutdown` 优雅关停（触发 FastAPI lifespan 关闭守护线程、uvicorn `should_exit` 正常退出并删除 `ui.pid`）；若无响应或超时，读取 `.ygg_data/ui.pid` 并校验目标确为命令行含 `yggdrasil` 的 python/pythonw 进程后再强制结束，避免误杀其他程序。
+3. **`toggle_autostart.bat`（开关开机自启）**：在当前用户启动文件夹 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup` 创建或移除 `Yggdrasil 后台自启.lnk`（Target 为 `pythonw.exe`、参数 `-m yggdrasil ui --no-browser`、工作目录为仓库根目录），打印「当前开机自启状态：已开启 / 已关闭」。也可在启动文件夹手动拖放该快捷方式。
 
-# 移除桌面快捷方式（同样支持 -WhatIf）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1 -Remove
-```
+### 网页内嵌自动定时采集与配置
+
+- 顶栏「自动定时采集：已开启 / 已关闭」开关与「每日自动维护」默认开启，检查间隔默认 30 分钟；守护线程在启动约 60 秒后做首次检查，之后按间隔执行 `run_collect_once`（复用底座 UTC 时间桶幂等键去重，关机错点后开机自动补抓当前周期），维护每天最多执行一次 `archive + gc`。
+- 配置与最近运行状态持久化在 `<数据目录>/ui_settings.json`（原子写入），对应接口 `GET /api/settings`、`POST /api/settings`；健康接口 `GET /api/health` 返回 `{"status": "ok", "pid": ...}`。
+- `ygg ui` CLI 启动时会预检目标地址 `/api/health` 防重复实例，并写入/清理 `<数据目录>/ui.pid`，同时加载仓库根目录 `.env` 中的默认值（不覆盖已存在的环境变量，因此开机自启 `pythonw` 也能拿到 `.env` 里的代理配置）。
+
+### 保留的 CLI 与前台窗口方式（全部可用）
+
+- **CLI**：`ygg ui`（或 `python -m yggdrasil ui`），支持 `--host`（默认 `127.0.0.1`）、`--port`、`--no-browser`；全部历史 CLI 命令保持不变，供未来上云复用。
+- **前台窗口脚本**：`launch_ui.ps1`（支持 `-Port`、`-NoBrowser`，`python.exe` 前台运行便于看日志）与 `create_desktop_shortcut.ps1`（创建/移除桌面「Yggdrasil 控制台.lnk」，快捷方式带 `-NoExit`）均继续保留。
 
 注意事项：
-- 快捷方式内记录的是脚本的**绝对路径**；仓库目录迁移后请在新位置重新运行一次 `create_desktop_shortcut.ps1` 覆盖更新。
+- 自启 `.lnk` 与桌面快捷方式内记录的都是**绝对路径**；仓库目录迁移后请在新位置重新双击一次 `toggle_autostart.bat`（先关再开，或直接在新机开）并重新运行 `create_desktop_shortcut.ps1`。
+- 迁移 `.ygg_data/` 时可一并带上 `ui_settings.json` 保留开关偏好；若迁移前在运行后台，先运行 `stop_ygg.bat` 确保 SQLite WAL 落盘并清理 `ui.pid`。
 - 控制台默认只绑定本地回环地址 `127.0.0.1`，请勿改为 `0.0.0.0` 暴露到局域网（页面无鉴权，仅供本机使用）。
-- 「一键全站采集」有非阻塞互斥锁防并发重入；单站「体检」走临时隔离库不污染正式任务台账；热库与任务列表只读查询使用 `PRAGMA query_only = ON`；「冷湖归档」需同时安装 `[lake]`（缺 `pyarrow` 时按钮结果条会直接给出 `.[lake]` 安装提示）。
+- 「一键全站采集」与自动采集共用非阻塞互斥锁防并发重入；单站「体检」走临时隔离库不污染正式任务台账；热库与任务列表只读查询使用 `PRAGMA query_only = ON`；「归档历史数据」需同时安装 `[lake]`（缺 `pyarrow` 时按钮结果条会直接给出 `.[lake]` 安装提示）。

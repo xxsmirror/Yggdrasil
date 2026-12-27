@@ -37,19 +37,30 @@ ygg docs sync --check                           # 检查自动文档是否与代
 
 > 完整子命令、参数与选项清单请查阅自动生成的 **`docs/CLI_REFERENCE.md`**（`ygg <cmd> --help` 亦可查看）；各站点代理模式、限速与定时计划见 **`docs/SITES_CATALOG.md`**。修改命令或 manifest 后请运行 `ygg docs sync` 刷新文档。
 
-## 3. 本地网页控制台与桌面双击启动（可选 `[ui]`）
+## 3. 本地网页控制台：双击即用 + 内置自动定时采集（可选 `[ui]`）
 
-温润米纸风本地实验台：一键全站采集、空间回收 GC / 冷湖归档（支持 dry-run 预演开关）、单站隔离体检抽屉、最新榜单只读搜索、异常任务标红（需 `[ui]`，已含于 `.[all]`）：
+日常零命令行用法——在文件管理器里双击 `scripts/` 下对应 `.bat` 即可（需先安装 `.[all]` 或 `.[ui]`）：
+
+| 双击脚本 | 作用 |
+| --- | --- |
+| `scripts/start_ygg.bat` | 检查 `http://127.0.0.1:8765/api/health`，已在运行则直接开网页；未运行则用 Conda `Yggdrasil` 环境的 **`pythonw.exe`** 无黑框静默启动，日志写入 `.ygg_data/logs/ui.log`，就绪后自动打开浏览器 |
+| `scripts/stop_ygg.bat` | 一键停止后台：优先调 `POST /api/system/shutdown` 优雅退出并清理 `ui.pid`，超时再按 PID 安全兜底结束 |
+| `scripts/toggle_autostart.bat` | 一键开启/关闭开机自启：在当前用户启动文件夹创建或移除 `Yggdrasil 后台自启.lnk`（指向 `pythonw.exe -m yggdrasil ui --no-browser`，工作目录为仓库根目录，开机纯静默不弹黑框也不弹浏览器），并提示当前自启状态；也可手动拖放该 `.lnk` 调整 |
+
+- **网页内嵌定时开关**：页面顶栏提供「自动定时采集：已开启 / 已关闭」开关、检查间隔（默认 30 分钟）与「每日自动维护」开关，实时显示上次自动执行时间。开启时后台启动约 1 分钟做首次检查；采集依靠底座时间桶天然去重（关机错点后开机可补抓当前周期），维护每天最多自动执行一次 `archive + gc`。设置保存在 `.ygg_data/ui_settings.json`。
+- 网页功能：一键全站采集、清理过期缓存（只删 14 天前临时快照与旧日志，绝不删榜单数据）、归档历史数据（90 天前旧数据压进冷库）——「先看效果（不真删/不真改）」默认勾选；另有单站隔离体检、榜单只读搜索、异常任务标红与右上角「? 使用说明」弹窗。
+
+原有命令行与 PowerShell 启动方式完整保留（供未来上云或调试使用）：
 
 ```powershell
-ygg ui                                          # 默认 http://127.0.0.1:8765，自动打开浏览器（--no-browser 可关闭）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch_ui.ps1   # 免激活 Conda、自动读 .env 与默认代理
-
-# 生成桌面「Yggdrasil 控制台.lnk」（-WhatIf 预演、-Remove 移除；双击图标即可启动并自动开浏览器）
-powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1
+ygg ui                                          # 默认 http://127.0.0.1:8765，自动开浏览器（--no-browser 关闭；含同样的后台自动定时）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch_ui.ps1   # 前台窗口运行，便于直接看控制台日志
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1 # 可选：生成桌面快捷方式
 ```
 
-## 4. Windows 无人值守定时采集
+## 4. Windows 无人值守定时采集（可选高级方案）
+
+控制台自带的「自动定时采集」已能满足日常需求，以下 PowerShell 计划任务脚本保留为可选独立方案（无需开网页后台）：
 
 无需预先 `conda activate` 或手动配置代理（读取 `.env`，未配置代理时默认 `http://127.0.0.1:7897`），日志写入 `.ygg_data/logs/daily.log`：
 

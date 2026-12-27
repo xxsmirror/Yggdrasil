@@ -680,6 +680,46 @@ def docs_sync_cmd(
         typer.echo(f"{state_text}: {item.path}")
 
 
+def _ui_already_running(url: str) -> bool:
+    """Return True if a healthy Yggdrasil UI instance already serves ``url``."""
+    import json
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(f"{url}/api/health", timeout=1.0) as resp:
+            if resp.status != 200:
+                return False
+            body = json.loads(resp.read().decode("utf-8"))
+            return isinstance(body, dict) and body.get("status") == "ok"
+    except Exception:  # noqa: BLE001 - connection refused / non-JSON means not running
+        return False
+
+
+def _load_ui_dotenv() -> None:
+    """Load repo ``.env`` defaults (e.g. proxy vars) without overriding env vars."""
+    env_path = Path(".env")
+    if not env_path.is_file():
+        return
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].strip()
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if not sep or not key or not key.isidentifier():
+            continue
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ('"', "'"):
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
 @app.command("ui")
 def ui_console(
     host: str = typer.Option(
@@ -690,7 +730,7 @@ def ui_console(
         False, "--no-browser", help="Do not automatically open the browser."
     ),
 ) -> None:
-    """Start the lightweight local web console (requires optional dependency group [ui])."""
+    """Start the local web console with built-in scheduled collection (needs [ui])."""
     # Lazy imports only: core `ygg` and `ygg-export` must work without [ui], and
     # the AST boundary audit forbids importing `yggdrasil.ui` from `runtime`.
     import importlib
@@ -710,19 +750,41 @@ def ui_console(
 
     url_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"http://{url_host}:{port}"
+
+    # Single-instance protection: reuse an already-running local instance.
+    if _ui_already_running(url):
+        typer.echo(f"Yggdrasil 本地后台已在运行：{url}（本次不重复启动）")
+        if not no_browser:
+            webbrowser.open(url)
+        return
+
+    _load_ui_dotenv()
+    data_path = Path(_state["data_dir"])
+    data_path.mkdir(parents=True, exist_ok=True)
+    pid_path = data_path / "ui.pid"
+
+    app_obj = ui_app_module.create_app(
+        data_dir=data_path, sites_dir=_state["sites_dir"]
+    )
+    config = uvicorn.Config(app_obj, host=host, port=port, log_level="info")
+    server = uvicorn.Server(config)
+    app_obj.state.uvicorn_server = server
+
     if not no_browser:
         timer = threading.Timer(1.0, webbrowser.open, args=(url,))
         timer.daemon = True
         timer.start()
     typer.echo(f"Yggdrasil 本地控制台启动中：{url}（默认仅绑定本地回环地址，按 Ctrl+C 停止）")
-    uvicorn.run(
-        ui_app_module.create_app(
-            data_dir=_state["data_dir"], sites_dir=_state["sites_dir"]
-        ),
-        host=host,
-        port=port,
-        log_level="info",
-    )
+
+    pid_path.write_text(str(os.getpid()), encoding="utf-8")
+    try:
+        server.run()
+    finally:
+        try:
+            if pid_path.is_file() and pid_path.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_path.unlink()
+        except OSError:
+            pass
 
 
 if __name__ == "__main__":

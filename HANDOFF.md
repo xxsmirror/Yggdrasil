@@ -1,9 +1,38 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 10B：轻量本地控制台 `ygg ui` 与 Windows 桌面一键启动快捷方式（含“去黑话、说人话”文案优化）** — **DONE — committed to Git (confirmed by user).**
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已提交（`cbea42b`）；Slice 10A 已提交（`2a2cdc2`）；Slice 10B 已实现、全量验证并经用户确认后提交 Git（含本机体验后的文案二次优化）。下一切片待用户指定。
-- Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`。控制台前端文案为纯静态文件，改动后浏览器 **Ctrl + F5** 即生效，无需重启 `ygg ui`。
+- Active Stage: **Slice 10C：Windows 零命令行后台静默守护 + 网页内嵌自动定时采集开关 + 双击即用脚本** — **DONE（代码与离线/隔离验证全绿，等待用户本机双击验收；未提交 Git）**。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已提交（`cbea42b`）；Slice 10A 已提交（`2a2cdc2`）；Slice 10B 已提交（`f1af546`）。Slice 10C 在保留全部历史 CLI 的前提下新增 UI 后台自动采集、健康/配置/优雅关停接口与三个双击 `.bat`，待用户双击体验确认后再授权 `git commit`。
+- Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+
+## Slice 10C Completion Record（后台自动定时守护 + 零命令行双击脚本）
+- **1. 本地配置与后台定时守护（`src/yggdrasil/ui/automation.py` 新增，零 FastAPI/uvicorn import）**
+  - `.ygg_data/ui_settings.json` 原子写（`.tmp` + `os.replace`），默认 `auto_collect_enabled=true`、`check_interval_minutes=30`、`auto_maintenance_enabled=true`；同时持久化 `last_auto_run_at` / `last_auto_status` / `last_auto_message` / `last_maintenance_at`（损坏 JSON 回退默认值不崩服务）。
+  - `AutoCollectDaemon` 在 FastAPI lifespan 启动/停止：首检延迟约 60s，之后按 `check_interval_minutes` 检查；复用 `service.run_collect_once`（底座 UTC 时间桶幂等去重，关机错点后开机补抓当前周期），维护每天最多自动跑一次真实 `run_archive(dry_run=False)` + `run_gc(dry_run=False)`（按本地自然日去重并落盘）。停止用 `stop_event` 立即唤醒 join，守护线程 `daemon=True`。
+- **2. FastAPI 路由与生命周期（`app.py`）与 CLI（`cli.py`）**
+  - 新增 `GET /api/health`（`status=ok` + `pid`）、`GET /api/settings`（开关 + 上次自动运行时间与状态 + `daemon_running`）、`POST /api/settings`（`UISettingsPatch` 局部校验更新，非法间隔/未知字段 422）、`POST /api/system/shutdown`（停止守护线程、置 `app.state.uvicorn_server.should_exit = True` 优雅退出，支持注入 `shutdown_callback`）。
+  - `cli.py` 仍仅用 `importlib` 懒加载 `uvicorn`/`yggdrasil.ui.app`（AST `runtime` 禁 import `ui` 不破）；改用 `uvicorn.Config` + `uvicorn.Server` 便于设置 `should_exit` 与绑定 `app.state.uvicorn_server`；启动前预检 `/api/health` 实现单实例复用（已在运行则开浏览器后退出），写入/仅按自身 PID 清理 `<data_dir>/ui.pid`，加载 `.env` 默认值（`os.environ.setdefault` 不覆盖现有环境变量，开机自启 `pythonw` 可拿到代理配置）。全部既有 CLI 命令与参数完整保留供未来上云。
+- **3. 前端顶栏与文案（`static/index.html`）**
+  - 标题/副标题/白话按钮/`排队中·重试中·彻底失败`/`? 使用说明` 保持；`先看效果（不真删/不真改）` 文案对齐且默认勾选。
+  - 顶栏新增「自动定时采集：已开启 / 已关闭」开关、`check_interval_minutes` 间隔下拉、「每日自动维护」开关与「上次自动执行」时间/状态展示（每 30s 自动刷新一次设置状态），使用说明弹窗新增自动采集与三个双击脚本说明。
+- **4. 三个双击 `.bat` 与共享执行器（`scripts/`）**
+  - `scripts/start_ygg.bat`：健康检查已在运行则直接开网页，否则 `cmd /d /c` 隐藏窗口把 `pythonw.exe -m yggdrasil --data-dir ... ui --no-browser` 的 stdout/stderr 重定向到 `.ygg_data/logs/ui.log`（实测 `pythonw` 重定向后句柄有效、uvicorn 日志完整落盘），45s 内轮询健康就绪后自动开浏览器。
+  - `scripts/stop_ygg.bat`：先 `POST /api/system/shutdown` 等最多 12s；超时兜底按 `ui.pid` 校验进程名与命令行含 `yggdrasil` 后结束并清理 PID 文件。
+  - `scripts/toggle_autostart.bat`：在当前用户 Startup 文件夹创建/移除 `Yggdrasil 后台自启.lnk`（Target `pythonw.exe`、Arguments `-m yggdrasil ui --no-browser`、WorkingDirectory 仓库根目录），打印当前自启状态与手动拖放提示。
+  - 三者转调 `ui_background.ps1`（UTF-8 BOM、PowerShell 5.1 解析 0 错误），支持可选 `-DataDir`/`-Port`/`-StartupDir`/`-NoBrowser` 参数便于隔离测试；原 `run_daily_collect.ps1`、`install_scheduled_task.ps1`、`launch_ui.ps1`、`create_desktop_shortcut.ps1` 均未删改。
+- **5. 测试与验证**
+  - `tests/ui/test_ui_app.py` 扩展至 24 项（新增健康、settings 持久化与 422、守护开关与每日一次维护、lifespan 线程启停与短时首检 mock 触发、shutdown 接口、CLI 单实例与 PID 写清、脚本 ASCII/BOM/关键字段与 tmp Startup 真实 COM `.lnk` 创建-校验-移除），全部离线不触真实联网/真实 `.ygg_data`/真实启动目录。
+  - 本机真实 `.bat` 隔离冒烟（端口 18766、临时数据目录、`-NoBrowser`，在 60s 首检前完成）：`start` 拉起 `pythonw` 且 `ui.log` 记录 uvicorn 启动日志 → 二次 `start` 复用同一实例 → `/api/health` PID 与 `ui.pid` 一致 → `POST /api/settings` 生效 → `stop` 走优雅关停退出码 0、`ui.pid` 已删除、日志含 `Application shutdown complete.`。临时目录已清理。
+  - 已运行 `ygg docs sync`（`CLI_REFERENCE.md` updated，`SITES_CATALOG.md` unchanged）与 `ygg docs sync --check` 通过。
+  - `ruff check src sites tests` → **All checks passed!**；全量 `pytest -q`（工作区 TEMP/`--basetemp`）→ **347 passed, 1 warning in 44.30s**（唯一 warning 为 Starlette `TestClient` httpx 上游弃用提示；较 340 基线净增 7 项，`test_ui_app.py` 17→24）。
+  - Scope respected：`sites/`、`exporter/`、`pyproject.toml`、核心默认依赖零改动；未执行 `git commit`。
+
+### 用户本机双击验收方式（Slice 10C）
+1. **启动**：在文件管理器进入 `scripts\`，双击 **`start_ygg.bat`**。若此前旧前台窗口/旧桌面快捷方式占着 8765，请先关掉旧窗口或先双击一次 `stop_ygg.bat` 再启动新后台；正常几秒后浏览器自动打开 `http://127.0.0.1:8765`，全程无残留黑框（`.ygg_data/logs/ui.log` 可看日志）。
+2. **网页开关**：顶栏右侧切换「自动定时采集：已开启 / 已关闭」、改间隔或「每日自动维护」，点「? 使用说明」看说明；设置写入 `.ygg_data/ui_settings.json`（配置后刷新页面仍保留）。
+3. **停止**：双击 **`stop_ygg.bat`**，黑框提示「已停止」并自动关闭；此时刷新网页应提示无法连接，`.ygg_data/ui.pid` 已消失，任务管理器无对应 `pythonw.exe`。
+4. **开机自启（可选）**：双击 **`toggle_autostart.bat`** 查看提示「当前开机自启状态：已开启」，再到 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Startup` 查看 `Yggdrasil 后台自启.lnk`；验收完若不想要开机自启，再双击一次变为「已关闭」即可。
+5. 验收满意后明确回复授权，再执行 Git 提交。
 
 ## Slice 10B Completion Record（轻量本地控制台 ygg ui + Windows 桌面一键启动）
 - **1. 依赖分组与轻量化红线（`pyproject.toml`）**

@@ -7,6 +7,9 @@ Callers construct an isolated instance via :func:`create_app` with explicit
 
 from __future__ import annotations
 
+import os
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +17,7 @@ from fastapi import Body, FastAPI, Query
 from fastapi.responses import FileResponse
 
 from yggdrasil.ui import service
+from yggdrasil.ui.automation import AutoCollectDaemon, UISettingsPatch, save_settings_patch
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _INDEX_HTML = _STATIC_DIR / "index.html"
@@ -22,19 +26,70 @@ _INDEX_HTML = _STATIC_DIR / "index.html"
 def create_app(
     data_dir: str | Path = ".ygg_data",
     sites_dir: str | Path = "sites",
+    *,
+    shutdown_callback: Callable[[], None] | None = None,
 ) -> FastAPI:
     """Build a FastAPI app bound to the given runtime data and sites directories."""
     data_path = Path(data_dir).resolve()
     sites_path = Path(sites_dir).resolve()
+    auto_daemon = AutoCollectDaemon(data_path, sites_path)
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        auto_daemon.start()
+        try:
+            yield
+        finally:
+            auto_daemon.stop()
 
     app = FastAPI(
-        title="Yggdrasil 本地控制台",
+        title="Yggdrasil 个人数据台",
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
+        lifespan=lifespan,
     )
     app.state.data_dir = data_path
     app.state.sites_dir = sites_path
+    app.state.auto_daemon = auto_daemon
+    app.state.shutdown_callback = shutdown_callback
+    app.state.uvicorn_server = None
+
+    @app.get("/api/health")
+    def api_health() -> dict[str, Any]:
+        """Lightweight readiness probe used by local launcher scripts."""
+        return {"status": "ok", "pid": os.getpid(), "service": "ygg-ui"}
+
+    @app.get("/api/settings")
+    def api_get_settings() -> dict[str, Any]:
+        """Return auto-collect switches and last automatic run status."""
+        return app.state.auto_daemon.status_dict()
+
+    @app.post("/api/settings")
+    def api_post_settings(
+        payload: UISettingsPatch | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Persist updated auto-collect switches and return current status."""
+        if payload is not None:
+            save_settings_patch(data_path, payload)
+        app.state.auto_daemon.notify_settings_changed()
+        return app.state.auto_daemon.status_dict()
+
+    @app.post("/api/system/shutdown")
+    def api_system_shutdown() -> dict[str, Any]:
+        """Request graceful shutdown of this local ``ygg ui`` server process."""
+        app.state.auto_daemon.stop()
+        server = getattr(app.state, "uvicorn_server", None)
+        if server is not None:
+            server.should_exit = True
+        if app.state.shutdown_callback is not None:
+            app.state.shutdown_callback()
+        return {
+            "ok": True,
+            "status": "shutting_down",
+            "pid": os.getpid(),
+            "message": "本地后台服务正在优雅退出，本页面稍后关闭即可。",
+        }
 
     @app.get("/", include_in_schema=False)
     def index() -> FileResponse:

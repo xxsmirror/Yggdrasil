@@ -6,9 +6,12 @@ Never touches real ``.ygg_data`` or the real Windows desktop.
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import subprocess
 import sys
+import threading
 import tomllib
 import types
 from datetime import UTC, datetime, timedelta
@@ -29,6 +32,7 @@ from yggdrasil.storage.record_store import RecordStore
 from yggdrasil.storage.task_store import TaskStore
 from yggdrasil.ui import service
 from yggdrasil.ui.app import create_app
+from yggdrasil.ui.automation import AutoCollectDaemon
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
@@ -252,11 +256,13 @@ def test_index_serves_warm_paper_page(client: TestClient) -> None:
         "立即采集全部站点",
         "清理过期缓存",
         "归档历史数据",
-        "先看效果（只预览，不真的删除或改动）",
+        "先看效果（不真删/不真改）",
         "? 使用说明",
         "排队中",
         "重试中",
         "彻底失败",
+        "自动定时采集",
+        "上次自动执行",
         "体检",
         "最新榜单浏览器",
         "最近任务与报错",
@@ -538,12 +544,31 @@ def test_cli_ui_lazy_start_options_and_browser(
 ) -> None:
     captured: dict[str, Any] = {}
 
-    def fake_uvicorn_run(app_obj: Any, **kwargs: Any) -> None:
-        captured["app"] = app_obj
-        captured["kwargs"] = kwargs
+    class _FakeConfig:
+        def __init__(self, app_obj: Any, **kwargs: Any) -> None:
+            self.app = app_obj
+            self.kwargs = kwargs
 
-    fake_uvicorn = types.SimpleNamespace(run=fake_uvicorn_run)
+    class _FakeServer:
+        def __init__(self, config: Any) -> None:
+            self.config = config
+            self.should_exit = False
+            self.pid_seen: str | None = None
+
+        def run(self) -> None:
+            self.pid_seen = (self.config.app.state.data_dir / "ui.pid").read_text(
+                encoding="utf-8"
+            )
+            captured["app"] = self.config.app
+            captured["kwargs"] = self.config.kwargs
+            captured["server"] = self
+            captured["pid_seen"] = self.pid_seen
+
+    fake_uvicorn = types.SimpleNamespace(Config=_FakeConfig, Server=_FakeServer)
     monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    import yggdrasil.runtime.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "_ui_already_running", lambda _url: False)
 
     opened: list[str] = []
     import webbrowser
@@ -579,6 +604,9 @@ def test_cli_ui_lazy_start_options_and_browser(
     assert captured["kwargs"]["port"] == 8899
     assert captured["app"].state.data_dir == data_dir.resolve()
     assert captured["app"].state.sites_dir == sites_dir.resolve()
+    assert captured["app"].state.uvicorn_server is captured["server"]
+    assert captured["pid_seen"] == str(os.getpid())
+    assert not (data_dir / "ui.pid").exists(), "ui.pid must be cleaned up on exit"
     assert opened == ["http://127.0.0.1:8899"]
 
     # --no-browser suppresses webbrowser.open.
@@ -587,6 +615,31 @@ def test_cli_ui_lazy_start_options_and_browser(
     assert res2.exit_code == 0, res2.output
     assert captured["kwargs"]["port"] == 8765
     assert opened == []
+
+
+def test_cli_ui_single_instance_guard_skips_second_server(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yggdrasil.runtime.cli as cli_module
+
+    monkeypatch.setattr(cli_module, "_ui_already_running", lambda _url: True)
+    fake_uvicorn = types.SimpleNamespace(
+        Config=lambda *a, **k: pytest.fail("Config must not be built"),
+        Server=lambda *a, **k: pytest.fail("Server must not be started"),
+    )
+    monkeypatch.setitem(sys.modules, "uvicorn", fake_uvicorn)
+    opened: list[str] = []
+    import webbrowser
+
+    monkeypatch.setattr(webbrowser, "open", lambda u: opened.append(u) or True)
+    data_dir = tmp_path / "data"
+    res = CliRunner().invoke(
+        cli_app, ["--data-dir", str(data_dir), "ui", "--port", "8765"]
+    )
+    assert res.exit_code == 0, res.output
+    assert "已在运行" in res.output
+    assert opened == ["http://127.0.0.1:8765"]
+    assert not (data_dir / "ui.pid").exists()
 
 
 def test_windows_ui_scripts_have_bom_and_expected_content() -> None:
@@ -603,3 +656,229 @@ def test_windows_ui_scripts_have_bom_and_expected_content() -> None:
     shortcut = shortcut_raw.decode("utf-8-sig")
     for needle in ("WScript.Shell", "Yggdrasil 控制台.lnk", "launch_ui.ps1", "Remove", "ShouldProcess"):
         assert needle in shortcut
+
+
+def test_health_endpoint(client: TestClient, env: dict[str, Path]) -> None:
+    before = sorted(p.name for p in env["data_dir"].iterdir())
+    resp = client.get("/api/health")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok" and body["pid"] == os.getpid()
+    assert sorted(p.name for p in env["data_dir"].iterdir()) == before
+
+
+def test_settings_defaults_and_persistence(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    app = create_app(data_dir=data_dir, sites_dir=tmp_path)
+    c = TestClient(app)
+
+    body = c.get("/api/settings").json()
+    assert body["auto_collect_enabled"] is True
+    assert body["check_interval_minutes"] == 30
+    assert body["auto_maintenance_enabled"] is True
+    assert body["last_auto_run_at"] is None and body["last_auto_status"] == "idle"
+
+    updated = c.post(
+        "/api/settings",
+        json={"auto_collect_enabled": False, "check_interval_minutes": 15},
+    )
+    assert updated.status_code == 200
+    assert updated.json()["auto_collect_enabled"] is False
+    assert updated.json()["check_interval_minutes"] == 15
+    assert updated.json()["auto_maintenance_enabled"] is True
+
+    raw_file = json.loads((data_dir / "ui_settings.json").read_text(encoding="utf-8"))
+    assert raw_file["auto_collect_enabled"] is False
+    assert raw_file["check_interval_minutes"] == 15
+
+    # A brand-new app instance reads the persisted file.
+    c2 = TestClient(create_app(data_dir=data_dir, sites_dir=tmp_path))
+    assert c2.get("/api/settings").json()["auto_collect_enabled"] is False
+    c3 = c2.post("/api/settings", json={"auto_maintenance_enabled": False}).json()
+    assert c3["auto_maintenance_enabled"] is False
+    assert c3["auto_collect_enabled"] is False
+
+    # Validation rejects non-positive interval and unknown keys.
+    assert c2.post("/api/settings", json={"check_interval_minutes": 0}).status_code == 422
+    assert c2.post("/api/settings", json={"unknown_key": 1}).status_code == 422
+
+
+def test_daemon_switch_control_and_daily_maintenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    app = create_app(data_dir=data_dir, sites_dir=tmp_path)
+    c = TestClient(app)
+
+    calls = {"collect": 0, "archive": 0, "gc": 0}
+
+    def fake_collect(_data: Path, _sites: Path) -> dict[str, Any]:
+        calls["collect"] += 1
+        return {"ok": True, "started": True, "message": "采集完成"}
+
+    def fake_archive(_data: Path, *, dry_run: bool = False) -> dict[str, Any]:
+        assert dry_run is False
+        calls["archive"] += 1
+        return {"ok": True, "message": "归档完成"}
+
+    def fake_gc(_data: Path, *, dry_run: bool = False) -> dict[str, Any]:
+        assert dry_run is False
+        calls["gc"] += 1
+        return {"ok": True, "message": "清理完成"}
+
+    monkeypatch.setattr(service, "run_collect_once", fake_collect)
+    monkeypatch.setattr(service, "run_archive", fake_archive)
+    monkeypatch.setattr(service, "run_gc", fake_gc)
+
+    daemon = app.state.auto_daemon
+    # Day 1 first tick: collect + daily archive/gc once.
+    first = daemon.run_check_once(now=T0)
+    assert first["ran_collect"] is True and first["ran_maintenance"] is True
+    assert calls == {"collect": 1, "archive": 1, "gc": 1}
+    s1 = c.get("/api/settings").json()
+    assert s1["last_auto_run_at"] is not None and s1["last_auto_status"] == "ok"
+    assert s1["last_maintenance_at"] is not None
+
+    # Same-day subsequent interval: collect runs again, maintenance capped at once/day.
+    second = daemon.run_check_once(now=T0 + timedelta(minutes=30))
+    assert second["ran_maintenance"] is False
+    assert calls == {"collect": 2, "archive": 1, "gc": 1}
+
+    # Turning auto_collect off via API prevents collection; maintenance still obeys its flag.
+    c.post("/api/settings", json={"auto_collect_enabled": False})
+    skipped = daemon.run_check_once(now=T0 + timedelta(minutes=60))
+    assert skipped["status"] == "skipped"
+    assert calls == {"collect": 2, "archive": 1, "gc": 1}
+
+    # Next calendar day: daily maintenance runs again, collect stays off.
+    next_day = daemon.run_check_once(now=T0 + timedelta(days=1))
+    assert next_day["ran_collect"] is False and next_day["ran_maintenance"] is True
+    assert calls == {"collect": 2, "archive": 2, "gc": 2}
+
+    # Turning auto_maintenance off too suppresses all background work.
+    c.post("/api/settings", json={"auto_maintenance_enabled": False})
+    none_ran = daemon.run_check_once(now=T0 + timedelta(days=2))
+    assert none_ran["status"] == "skipped"
+    assert calls == {"collect": 2, "archive": 2, "gc": 2}
+
+
+def test_daemon_lifespan_and_thread_wakeup_offline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    triggered = threading.Event()
+    collect_calls: list[int] = []
+
+    def fake_collect(_d: Path, _s: Path) -> dict[str, Any]:
+        collect_calls.append(1)
+        triggered.set()
+        return {"ok": True, "message": "ok"}
+
+    monkeypatch.setattr(service, "run_collect_once", fake_collect)
+    monkeypatch.setattr(
+        service,
+        "run_archive",
+        lambda *a, **k: pytest.fail("maintenance disabled in this test"),
+    )
+
+    app = create_app(data_dir=data_dir, sites_dir=tmp_path)
+    daemon = app.state.auto_daemon
+    with TestClient(app) as c:
+        assert daemon.is_running() is True
+        assert c.get("/api/health").status_code == 200
+    assert not daemon.is_running(), "lifespan shutdown must stop the daemon thread"
+
+    # Also verify a short initial delay actually triggers mocked collection without network.
+    from yggdrasil.ui.automation import UISettingsPatch, save_settings_patch
+
+    save_settings_patch(data_dir, UISettingsPatch(auto_maintenance_enabled=False))
+    fast_daemon = AutoCollectDaemon(data_dir, tmp_path, initial_delay_seconds=0.05)
+    fast_daemon.start()
+    try:
+        assert triggered.wait(timeout=3.0) is True
+    finally:
+        fast_daemon.stop()
+    assert not fast_daemon.is_running() and collect_calls
+
+
+def test_shutdown_endpoint_triggers_graceful_server_exit(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    called: list[bool] = []
+    app = create_app(data_dir=data_dir, sites_dir=tmp_path, shutdown_callback=lambda: called.append(True))
+    fake_server = types.SimpleNamespace(should_exit=False)
+    app.state.uvicorn_server = fake_server
+    c = TestClient(app)
+    resp = c.post("/api/system/shutdown")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["ok"] is True and body["status"] == "shutting_down"
+    assert body["pid"] == os.getpid() and "message" in body
+    assert fake_server.should_exit is True
+    assert called == [True]
+
+
+def test_windows_double_click_scripts_content_and_shortcut(tmp_path: Path) -> None:
+    scripts_dir = REPO_ROOT / "scripts"
+    start_bat = (scripts_dir / "start_ygg.bat").read_bytes()
+    stop_bat = (scripts_dir / "stop_ygg.bat").read_bytes()
+    toggle_bat = (scripts_dir / "toggle_autostart.bat").read_bytes()
+    for raw in (start_bat, stop_bat, toggle_bat):
+        raw.decode("ascii")  # pure-ASCII body avoids chcp 65001 multi-byte offset bugs
+        assert b"chcp 65001 >nul" in raw
+        assert b"ui_background.ps1" in raw
+    assert b"/api/health" in start_bat and b"pythonw.exe -m yggdrasil ui --no-browser" in start_bat
+    assert b"/api/system/shutdown" in stop_bat and b"ui.pid" in stop_bat
+    assert b"pythonw.exe -m yggdrasil ui --no-browser" in toggle_bat
+
+    ps1_raw = (scripts_dir / "ui_background.ps1").read_bytes()
+    assert ps1_raw.startswith(b"\xef\xbb\xbf")
+    ps1_text = ps1_raw.decode("utf-8-sig")
+    for needle in (
+        "pythonw.exe",
+        "-WindowStyle Hidden",
+        "ui.log",
+        "ui.pid",
+        "Yggdrasil 后台自启.lnk",
+        "Start Menu",
+        "Startup",
+        "pythonw.exe -m yggdrasil ui --no-browser",
+        "当前开机自启状态",
+    ):
+        assert needle in ps1_text
+
+    if sys.platform != "win32":
+        return
+    # Isolated Startup folder in tmp_path: verify real COM .lnk create -> inspect -> remove.
+    startup_dir = tmp_path / "Startup"
+    base_cmd = [
+        "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", str(scripts_dir / "ui_background.ps1"),
+        "-Action", "toggle-autostart",
+        "-StartupDir", str(startup_dir),
+        "-RepoRoot", str(tmp_path),
+    ]
+    r1 = subprocess.run(base_cmd, capture_output=True, timeout=30, check=False)
+    assert r1.returncode == 0, (r1.stdout + r1.stderr).decode("utf-8", errors="replace")
+    lnk = startup_dir / "Yggdrasil 后台自启.lnk"
+    assert lnk.is_file()
+
+    inspect_cmd = (
+        f"$s=(New-Object -ComObject WScript.Shell).CreateShortcut('{lnk}'); "
+        "Write-Output ($s.TargetPath + '|' + $s.Arguments + '|' + $s.WorkingDirectory)"
+    )
+    info = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", inspect_cmd],
+        capture_output=True, timeout=30, check=True,
+    ).stdout.decode("ascii", errors="ignore").strip()
+    target, args, workdir = info.split("|")
+    assert Path(target).name.lower() == "pythonw.exe"
+    assert target.lower().endswith("pythonw.exe") and Path(target).is_file()
+    assert args == "-m yggdrasil ui --no-browser"
+    assert Path(workdir) == tmp_path
+
+    r2 = subprocess.run(base_cmd, capture_output=True, timeout=30, check=False)
+    assert r2.returncode == 0 and not lnk.exists()
