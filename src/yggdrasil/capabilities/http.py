@@ -19,7 +19,11 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from yggdrasil.capabilities.auth import CredentialProvider
-from yggdrasil.capabilities.proxy import proxy_mounts, sanitize_headers
+from yggdrasil.capabilities.proxy import (
+    httpx_proxy_mounts,
+    proxy_mounts,
+    sanitize_headers,
+)
 from yggdrasil.capabilities.rate_limit import (
     Clock,
     RateLimiter,
@@ -177,8 +181,9 @@ class HTTPClient:
     def _build_client(self, transport: Any | None) -> Any:
         httpx = _lazy_httpx()
         if transport is not None:
-            return httpx.Client(transport=transport, mounts=self._mounts or None)
-        return httpx.Client(mounts=self._mounts or None)
+            return httpx.Client(transport=transport)
+        mounts = httpx_proxy_mounts(self._mounts)
+        return httpx.Client(mounts=mounts or None)
 
     def close(self) -> None:
         """Release the underlying httpx client (no-op for injected transports)."""

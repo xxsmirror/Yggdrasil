@@ -1,0 +1,35 @@
+site_id: hackernews_ranks
+name: Hacker News Ranks
+version: "1.0"
+mode: full
+workers: [watch]
+capabilities: [http, rate_limit, retry]
+external_bins: []
+rate_limit:
+  requests_per_minute: 30
+  max_concurrency: 2
+default_sinks: [json]
+export:
+  entry_worker: watch
+  entry_action: poll_top
+  default_sink: json
+  extra_assets: []
+schedules:
+  - action: poll_top
+    worker: watch
+    interval_seconds: 1800
+    target_url: https://hacker-news.firebaseio.com/v0/topstories.json
+    params:
+      board: top
+      limit: 30
+    priority: 50
+    enabled: true
+  - action: poll_best
+    worker: watch
+    interval_seconds: 7200
+    target_url: https://hacker-news.firebaseio.com/v0/beststories.json
+    params:
+      board: best
+      limit: 30
+    priority: 60
+    enabled: true

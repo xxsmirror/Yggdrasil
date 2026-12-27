@@ -34,6 +34,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
+from yggdrasil.capabilities.proxy import httpx_proxy_mounts, proxy_mounts
 from yggdrasil.contracts.artifact import Artifact
 from yggdrasil.contracts.errors import YggdrasilError
 from yggdrasil.storage.artifact_store import ArtifactStore
@@ -99,7 +100,12 @@ class HttpxRangeTransport:
     def _build_client(self) -> Any:
         import httpx
 
-        return httpx.Client(transport=self._transport, timeout=self._timeout)
+        mounts = httpx_proxy_mounts(proxy_mounts()) if self._transport is None else None
+        return httpx.Client(
+            transport=self._transport,
+            timeout=self._timeout,
+            mounts=mounts,
+        )
 
     def fetch(self, url: str, *, headers: Mapping[str, str], timeout: float) -> RangeDownload:
         """Send a ranged GET and return a streaming response wrapper."""

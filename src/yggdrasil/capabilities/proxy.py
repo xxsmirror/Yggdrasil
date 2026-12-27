@@ -126,3 +126,19 @@ def proxy_mounts(
     if https is not None:
         mounts["https://"] = https
     return mounts
+
+
+def httpx_proxy_mounts(mounts: Mapping[str, str]) -> dict[str, Any]:
+    """Convert a scheme->proxy-URL mapping into ``httpx.Client`` mounts.
+
+    ``httpx`` requires ``BaseTransport`` instances in ``mounts``; passing raw
+    proxy URL strings raises ``AttributeError: 'str' object has no attribute
+    'handle_request'`` on the first request. ``httpx`` is imported lazily so
+    this module stays loadable without the optional ``[http]`` group.
+    """
+    import httpx
+
+    return {
+        prefix: httpx.HTTPTransport(proxy=url)
+        for prefix, url in mounts.items()
+    }

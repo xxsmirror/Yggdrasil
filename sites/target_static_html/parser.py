@@ -36,7 +36,7 @@ def _strip_tags(html_text: str) -> str:
 
 
 def _is_http(url: str) -> bool:
-    return url.startswith("http://") or url.startswith("https://")
+    return url.startswith(("http://", "https://"))
 
 
 def parse(artifact, raw_bytes: bytes) -> PluginResult:

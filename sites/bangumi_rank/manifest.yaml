@@ -1,0 +1,26 @@
+site_id: bangumi_rank
+name: Bangumi Anime Rank
+version: "1.0"
+mode: lite
+workers: [watch]
+capabilities: [http, rate_limit, retry]
+external_bins: []
+rate_limit:
+  requests_per_minute: 10
+  max_concurrency: 1
+default_sinks: [json]
+export:
+  entry_worker: watch
+  entry_action: poll
+  default_sink: json
+  extra_assets: []
+schedules:
+  - action: poll
+    worker: watch
+    interval_seconds: 86400
+    target_url: https://bgm.tv/anime/browser?sort=rank&page=1
+    params:
+      board: rank
+      page: 1
+    priority: 50
+    enabled: true
