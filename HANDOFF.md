@@ -1,8 +1,8 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **v1.1 收官（Slice 6B）：极简定时发条 Scheduler + `ygg site new` 脚手架 + AI 百行上下文速查单 `docs/PLUGIN_API.md`** — **DONE — committed & tagged v1.1.0.** v1.1.0 已发布。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）。
+- Active Stage: **Slice 7：Worker 线程池并发（`ygg run --concurrency N`）与跨线程同站限速共享** — **DONE — awaiting user confirmation to commit.**
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已完成实现与全量验证，待确认后提交。
 - Slice 0 (Stage 2): **DONE — committed.**
 - Slice 1 (storage layer): **DONE — committed.**
 - Slice 2 (capabilities + plugin_loader): **DONE — committed.**
@@ -63,6 +63,23 @@
   - `tests/architecture/test_import_boundaries.py` — 纯内存 stdlib 放行 + requests/curl_cffi/subprocess/playwright 拦截。
 - Verification (Conda env `Yggdrasil`): `ruff check src tests` → **All checks passed**; `pytest -q` → **178 passed in ~11.5s** (含 `tests/architecture/` AST 边界审计与 `tests/export/` 黑盒冒烟)。
 - Scope respected: 未编写 Scheduler、未新增 `ygg site new`、未写 `PLUGIN_API.md`；未破坏既有 AST 架构红线；`contracts/` 仅 additive 扩展；`storage/`、`workers/watch`、`workers/graph` 源码未改。
+
+## Slice 7 Completion Record (Worker 线程池并发 + 跨线程同站限速共享)
+- `capabilities/rate_limit.py`：
+  - `TokenBucketRateLimiter.acquire()` 改为持锁 refill + 检查消费 + 锁外睡眠 + 重新持锁复核的循环，彻底消除多线程醒后超额透支（token 不会为负）；非法 `tokens <= 0` 明确报错。
+  - `ConcurrencyLimiter.release()` 防护不匹配释放（负计数抛 `RuntimeError`）并改 `notify_all()`；`Condition` 本身保证多线程语义安全。
+- `capabilities/retry.py`：`CircuitBreaker` 全部状态读写/迁移由 `threading.RLock` 串行化（`state` / `before_request` / `record_result` / `_trip` / `_reset`），共享 breaker 在多线程下仅允许一个 half-open 探测、不丢失败计数。
+- `runtime/plugin_loader.py`：
+  - 新增线程安全 `SiteLimiterRegistry`（`threading.Lock` 按 `site_id` 缓存同一 `SiteLimiters(RateLimiter, CircuitBreaker)` 实例，不同站点互不干扰）与 `SiteLimiters` 数据类；能力模块延迟导入，保持导出包裁剪兼容。
+  - `build_capability_context` / `load_and_assemble` 新增可选 `site_limiter_registry`；当注册表存在时，把共享 `RateLimiter` / `CircuitBreaker` 绑定到 `HTTPClient`、`rate_limit` 与 `retry` 能力，保证跨线程同站 `requests_per_minute`、`max_concurrency` 与熔断状态完全一致。
+  - 新增 `set_active_site_limiter_registry` / `reset_active_site_limiter_registry`（`ContextVar` 线程/上下文局部），供线程池自动向既有 Worker 注入共享注册表，Worker 源码零改动。
+- `runtime/runner.py`（新增）：`run_worker_pool(worker_type, data_dir, sites_dir, *, concurrency=1, max_tasks=None, once=False, ...)` 返回 `PoolStats(processed, succeeded, failed)`。
+  - `concurrency == 1`：直接走原轻量单线程逻辑（行为与既有 CLI 一致）。
+  - `concurrency > 1`：`ThreadPoolExecutor(max_workers=concurrency)`；每线程独立 `TaskStore` / `RecordStore` / `EventStore` 连接（初始化前串行建表+WAL，避免 Windows 并发初始化锁冲突），唯一 `lease_owner=f"{worker_type}-pid<pid>-t<index>"`；共享 `SiteLimiterRegistry`、线程安全 `_TaskQuota` 剩余配额计数器与 `stop_event`；捕获 `KeyboardInterrupt` 时置位 `stop_event` 并等待在途任务收尾。
+- `runtime/cli.py`：`ygg run` 新增 `--concurrency` / `-c`（默认 `1`，`min=1`），接入 `run_worker_pool` 并输出 `processed/succeeded/failed`；`README.md` 补充 `ygg run --worker watch -c 4` 并发示例与同站限速说明。
+- Tests added (`tests/runtime/test_concurrency.py`, 14 项，全离线)：`threading.Barrier` 证明两个不同站点真并发；4 线程抢 4 条 `max_concurrency: 1` 同站任务时活跃请求严格 `<= 1` 且不重不漏成功；共享熔断器跨线程 trip/fast-fail；`max_tasks` 精确配额与唯一 `lease_owner` 正则校验；`stop_event` 优雅收尾；TokenBucket / ConcurrencyLimiter / CircuitBreaker / `SiteLimiterRegistry` 多线程安全；`ygg run --worker watch -c 2` CLI 端到端与非法并发参数拒绝。
+- Verification (Conda env `Yggdrasil`): `ruff check src sites tests` → **All checks passed**; `pytest -q` → **219 passed in ~16s**（含 `tests/architecture/` AST 边界审计与 `tests/export/` 黑盒冒烟）；`ygg run --help` 显示 `--concurrency/-c`。
+- Scope respected: 未引入 asyncio、未改插件接口；`contracts/`、`storage/`、`exporter/`、`sites/` 与 `workers/**` 零改动，watch/graph/media 三个 Worker 仍互相零 import（AST 审计通过）；`README.md` / `HANDOFF.md` 已同步，等待用户确认后再提交 Git。
 
 ## Slice 6B Completion Record (v1.1 收官 — Scheduler + 脚手架 + AI 速查单)
 - `contracts/plugin.py` — 新增 `ScheduleSpec`（`action` / `worker`(watch|graph|media) / `interval_seconds`(>=10) / `target_url` / `params` / `priority`(0..100) / `enabled`）与 `SiteManifest.schedules: list[ScheduleSpec] = []`（纯 additive，既有 manifest 向后兼容）。

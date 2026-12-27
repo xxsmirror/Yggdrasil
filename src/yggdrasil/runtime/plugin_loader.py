@@ -14,15 +14,23 @@ from __future__ import annotations
 
 import importlib.util
 import re
+import threading
 from collections.abc import Callable
+from contextvars import ContextVar, Token
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
 from yggdrasil.contracts.capabilities import GatedCapabilityContext
 from yggdrasil.contracts.errors import SitePluginError
 from yggdrasil.contracts.plugin import SiteManifest
+
+if TYPE_CHECKING:
+    from yggdrasil.capabilities.rate_limit import Clock, RateLimiter, Sleeper
+    from yggdrasil.capabilities.retry import CircuitBreaker
+    from yggdrasil.contracts.plugin import RateLimit
 
 MANIFEST_NAME = "manifest.yaml"
 PARSER_NAME = "parser.py"
@@ -31,6 +39,100 @@ CONNECTOR_NAME = "connector.py"
 # site_id must be a valid identifier segment: alphanumeric + underscore + hyphen,
 # no path separators, no ".." traversal.
 _SITE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
+
+
+@dataclass(frozen=True)
+class SiteLimiters:
+    """Per-site pair of shared :class:`RateLimiter` and :class:`CircuitBreaker`."""
+
+    rate_limiter: RateLimiter
+    breaker: CircuitBreaker
+
+
+class SiteLimiterRegistry:
+    """Thread-safe per-site cache of rate limiters and circuit breakers.
+
+    One registry is shared by every thread of a worker pool. Tasks targeting
+    different ``site_id`` values receive distinct instances (full parallel
+    throughput), while tasks targeting the same site share the exact same token
+    bucket, concurrency semaphore and circuit-breaker state — preventing a
+    pool from overwhelming a single target site.
+    """
+
+    def __init__(
+        self,
+        *,
+        clock: Clock | None = None,
+        sleeper: Sleeper | None = None,
+        breaker: dict[str, Any] | None = None,
+    ) -> None:
+        self._clock = clock
+        self._sleeper = sleeper
+        self._breaker_kwargs = dict(breaker or {})
+        self._lock = threading.Lock()
+        self._entries: dict[str, SiteLimiters] = {}
+
+    def get(self, site_id: str, rate: RateLimit) -> SiteLimiters:
+        """Return the shared limiter + breaker for ``site_id``, creating once."""
+        with self._lock:
+            entry = self._entries.get(site_id)
+            if entry is None:
+                # Lazy imports keep plugin_loader importable in trimmed export
+                # packages that may not include any capability modules.
+                from yggdrasil.capabilities.rate_limit import RateLimiter
+                from yggdrasil.capabilities.retry import CircuitBreaker
+
+                entry = SiteLimiters(
+                    rate_limiter=RateLimiter(
+                        rate.requests_per_minute,
+                        rate.max_concurrency,
+                        clock=self._clock,
+                        sleeper=self._sleeper,
+                    ),
+                    breaker=CircuitBreaker(
+                        **self._breaker_kwargs, clock=self._clock, sleeper=self._sleeper
+                    ),
+                )
+                self._entries[site_id] = entry
+            return entry
+
+    def site_ids(self) -> list[str]:
+        """Return a snapshot of registered site ids."""
+        with self._lock:
+            return list(self._entries)
+
+
+# Context-local active registry: worker loops install their shared registry
+# here so existing worker code (which calls load_and_assemble without knowing
+# about pools) transparently binds to the same per-site limiters.
+_ACTIVE_SITE_LIMITER_REGISTRY: ContextVar[SiteLimiterRegistry | None] = ContextVar(
+    "ygg_active_site_limiter_registry", default=None
+)
+
+
+def set_active_site_limiter_registry(
+    registry: SiteLimiterRegistry | None,
+) -> Token[SiteLimiterRegistry | None]:
+    """Install ``registry`` for the calling thread/context; return a reset token."""
+    return _ACTIVE_SITE_LIMITER_REGISTRY.set(registry)
+
+
+def reset_active_site_limiter_registry(
+    token: Token[SiteLimiterRegistry | None],
+) -> None:
+    """Restore the previous active registry using ``token``."""
+    _ACTIVE_SITE_LIMITER_REGISTRY.reset(token)
+
+
+def _bind_shared_limiters(client: Any, limiters: SiteLimiters) -> None:
+    """Bind registry-owned limiter + breaker onto an existing HTTPClient.
+
+    ``HTTPClient`` constructs its own limiter/breaker in ``__init__``; rebinding
+    these two attributes lets every thread's HTTP client honour the shared
+    per-site budget and circuit state without changing the HTTPClient API.
+    """
+    client._rate_limiter = limiters.rate_limiter
+    client._breaker = limiters.breaker
 
 
 def _validate_site_id(site_id: str) -> None:
@@ -126,6 +228,7 @@ def build_capability_context(
     sleeper: Any | None = None,
     browser_backend: Any | None = None,
     browser_proxy: str | None = None,
+    site_limiter_registry: SiteLimiterRegistry | None = None,
 ) -> GatedCapabilityContext:
     """Assemble real capability instances into a gated context for ``manifest``.
 
@@ -135,6 +238,10 @@ def build_capability_context(
     capabilities layer never imports storage. ``browser_backend`` lets tests
     inject a fake browser (no Chromium); when omitted the real Playwright
     backend is used but ``playwright`` is only imported on first use.
+
+    ``site_limiter_registry`` (or the thread-local active registry installed by
+    :func:`run_worker_pool`) supplies the shared per-site ``RateLimiter`` and
+    ``CircuitBreaker`` so concurrent threads never bypass a site's limits.
     """
     from yggdrasil.capabilities.auth import CredentialProvider
     from yggdrasil.capabilities.http import HTTPClient
@@ -143,6 +250,8 @@ def build_capability_context(
     from yggdrasil.capabilities.retry import CircuitBreaker, RetryPolicy
 
     rate = manifest.rate_limit
+    registry = site_limiter_registry or _ACTIVE_SITE_LIMITER_REGISTRY.get()
+    limiters = registry.get(manifest.site_id, rate) if registry is not None else None
     providers: dict[str, Callable[[], Any]] = {}
 
     if "http" in manifest.capabilities:
@@ -152,6 +261,8 @@ def build_capability_context(
             clock=clock,
             sleeper=sleeper,
         )
+        if limiters is not None:
+            _bind_shared_limiters(client, limiters)
         providers["http"] = lambda: client
 
     if "browser" in manifest.capabilities:
@@ -168,14 +279,22 @@ def build_capability_context(
         providers["proxy"] = sanitize_headers
 
     if "rate_limit" in manifest.capabilities:
-        limiter = RateLimiter(
-            rate.requests_per_minute, rate.max_concurrency, clock=clock, sleeper=sleeper
+        limiter = (
+            limiters.rate_limiter
+            if limiters is not None
+            else RateLimiter(
+                rate.requests_per_minute, rate.max_concurrency, clock=clock, sleeper=sleeper
+            )
         )
         providers["rate_limit"] = lambda: limiter
 
     if "retry" in manifest.capabilities:
         policy = RetryPolicy(clock=clock, sleeper=sleeper)
-        breaker = CircuitBreaker(clock=clock, sleeper=sleeper)
+        breaker = (
+            limiters.breaker
+            if limiters is not None
+            else CircuitBreaker(clock=clock, sleeper=sleeper)
+        )
         providers["retry"] = lambda: {"policy": policy, "breaker": breaker}
 
     if "auth" in manifest.capabilities:
@@ -205,6 +324,7 @@ def load_and_assemble(
     sleeper: Any | None = None,
     browser_backend: Any | None = None,
     browser_proxy: str | None = None,
+    site_limiter_registry: SiteLimiterRegistry | None = None,
 ) -> tuple[SiteManifest, dict[str, Any], GatedCapabilityContext]:
     """Convenience: load the plugin and build its gated capability context."""
     plugin = load_plugin(sites_dir, site_id)
@@ -217,5 +337,6 @@ def load_and_assemble(
         sleeper=sleeper,
         browser_backend=browser_backend,
         browser_proxy=browser_proxy,
+        site_limiter_registry=site_limiter_registry,
     )
     return plugin["manifest"], plugin, ctx

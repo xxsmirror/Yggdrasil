@@ -40,10 +40,15 @@ ygg site new <site_id> --mode lite --worker graph   # 脚手架新建站点插�
 ygg enqueue <site_id> --worker graph --action fetch_page --url https://example.test/start
 ygg schedule run --once                    # 定时发条派单（无状态，可 cron / 循环）
 ygg run --worker graph --max-tasks 50      # 跑一个 worker（watch | graph | media）
+ygg run --worker watch -c 4                # 4 线程并发跑 watch（--concurrency 4）
 ygg status                                 # 查看任务统计、记录数、最近事件
 ```
 
 全局选项：`--data-dir`（env `YGG_DATA_DIR`，默认 `./.ygg_data`）、`--sites-dir`（默认 `./sites`）。
+
+`ygg run --concurrency N` / `-c N`（默认 `1`，必须 `>= 1`）：多线程并发处理任务，每个线程持有独立的
+SQLite 连接与唯一 `lease_owner`；不同站点全速并发，同一站点的所有线程共享该站点 `manifest.yaml`
+声明的 `requests_per_minute`、`max_concurrency` 与熔断器状态，绝不冲垮单一目标站。
 
 ### 3. 新建一个站点插件
 

@@ -21,12 +21,9 @@ import typer
 
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import _validate_site_id, load_manifest
+from yggdrasil.runtime.runner import run_worker_pool
 from yggdrasil.runtime.scheduler import run_loop as scheduler_run_loop
 from yggdrasil.runtime.scheduler import tick as scheduler_tick
-from yggdrasil.runtime.workers.graph import GraphWorker
-from yggdrasil.runtime.workers.media import MediaWorker
-from yggdrasil.runtime.workers.watch import WatchWorker
-from yggdrasil.storage.artifact_store import ArtifactStore
 from yggdrasil.storage.record_store import EventStore, RecordStore
 from yggdrasil.storage.task_store import TaskStore
 
@@ -68,10 +65,6 @@ def _record_store() -> RecordStore:
 
 def _event_store() -> EventStore:
     return EventStore(_state["data_dir"] / "events.db")
-
-
-def _artifact_store() -> ArtifactStore:
-    return ArtifactStore(_state["data_dir"] / "artifacts")
 
 
 @site_app.command("list")
@@ -270,52 +263,26 @@ def run(
     worker: str = typer.Option(..., "--worker", help="watch | graph | media"),
     once: bool = typer.Option(False, "--once", help="Process a single task then exit."),
     max_tasks: int = typer.Option(1000, "--max-tasks", min=1, help="Stop after N tasks."),
+    concurrency: int = typer.Option(
+        1, "--concurrency", "-c", min=1, help="Number of worker threads (per-site limits are shared)."
+    ),
 ) -> None:
     """Run a worker consuming tasks from the ledger."""
     if worker not in ("watch", "graph", "media"):
         typer.echo(f"unsupported worker for CLI run: {worker}")
         raise typer.Exit(code=1)
-    stores = {
-        "task": _task_store(),
-        "artifact": _artifact_store(),
-        "record": _record_store(),
-        "event": _event_store(),
-    }
-    try:
-        if worker == "graph":
-            w = GraphWorker(
-                task_store=stores["task"],
-                artifact_store=stores["artifact"],
-                record_store=stores["record"],
-                event_store=stores["event"],
-                sites_dir=_state["sites_dir"],
-            )
-        elif worker == "media":
-            w = MediaWorker(
-                task_store=stores["task"],
-                artifact_store=stores["artifact"],
-                record_store=stores["record"],
-                event_store=stores["event"],
-            )
-        else:
-            w = WatchWorker(
-                task_store=stores["task"],
-                artifact_store=stores["artifact"],
-                record_store=stores["record"],
-                event_store=stores["event"],
-                sites_dir=_state["sites_dir"],
-            )
-        if once:
-            processed = w.run_once()
-            count = 1 if processed is not None else 0
-        else:
-            processed = w.run_until_empty(max_tasks=max_tasks)
-            count = len(processed)
-        typer.echo(f"worker={worker} processed={count}")
-    finally:
-        stores["task"].close()
-        stores["record"].close()
-        stores["event"].close()
+    stats = run_worker_pool(
+        worker,
+        _state["data_dir"],
+        _state["sites_dir"],
+        concurrency=concurrency,
+        max_tasks=max_tasks,
+        once=once,
+    )
+    typer.echo(
+        f"worker={worker} processed={stats.processed} "
+        f"succeeded={stats.succeeded} failed={stats.failed}"
+    )
 
 
 def _safe_manifest(sites_dir: Path, name: str):

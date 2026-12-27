@@ -49,7 +49,9 @@ class TokenBucketRateLimiter:
     Each call to :meth:`acquire` consumes one token. When the bucket is empty
     the limiter sleeps just long enough for the required tokens to refill,
     then proceeds — so callers observe a precise, deterministic cadence when
-    driven by an injected clock + sleeper.
+    driven by an injected clock + sleeper. All state transitions are guarded
+    by a :class:`threading.Lock`, making the limiter safe to share across
+    worker threads.
     """
 
     def __init__(
@@ -81,31 +83,31 @@ class TokenBucketRateLimiter:
         """Block until ``tokens`` can be consumed; return the grant time.
 
         Sleeps only the precise deficit duration via the injected sleeper, so
-        deterministic tests observe exact timing without real delays.
+        deterministic tests observe exact timing without real delays. The
+        refill + check-and-consume step is re-verified under the lock after
+        waking, so concurrent threads can never overdraw the bucket.
         """
-        with self._lock:
-            now = self._clock()
-            self._refill(now)
-            if self._tokens >= tokens:
-                self._tokens -= tokens
-                return now
-            deficit = tokens - self._tokens
-            wait = deficit / self._rate
-        # Sleep outside the lock so concurrent waiters queue naturally.
-        self._sleeper(wait)
-        with self._lock:
-            now = self._clock()
-            self._refill(now)
-            self._tokens -= tokens
-            return now
+        if tokens <= 0:
+            raise ValueError("tokens must be > 0")
+        while True:
+            with self._lock:
+                now = self._clock()
+                self._refill(now)
+                if self._tokens >= tokens:
+                    self._tokens -= tokens
+                    return now
+                deficit = tokens - self._tokens
+                wait = deficit / self._rate
+            # Sleep outside the lock so concurrent waiters queue naturally.
+            self._sleeper(wait)
 
 
 class ConcurrencyLimiter:
     """Counting-semaphore bounding the number of in-flight operations.
 
     Used to honour ``manifest.yaml``'s ``max_concurrency``. Acquiring blocks
-    (via the injected sleeper + clock) only when more than ``max`` callers are
-    already inside the critical section.
+    on a :class:`threading.Condition` only when more than ``max`` callers are
+    already inside the critical section, so it is safe to share across threads.
     """
 
     def __init__(
@@ -134,8 +136,10 @@ class ConcurrencyLimiter:
     def release(self) -> None:
         """Return a previously acquired slot to the pool."""
         with self._cond:
+            if self._active <= 0:
+                raise RuntimeError("release() called without a matching acquire()")
             self._active -= 1
-            self._cond.notify()
+            self._cond.notify_all()
 
 
 class RateLimiter:

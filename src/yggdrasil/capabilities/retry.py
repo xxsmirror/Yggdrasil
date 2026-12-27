@@ -13,6 +13,7 @@ this prevents uncontrolled hammering of a target site.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from enum import Enum
@@ -136,7 +137,12 @@ class CircuitOpenError(Exception):
 
 
 class CircuitBreaker:
-    """Trip after ``threshold`` consecutive blocking/auth failures, then cool down."""
+    """Trip after ``threshold`` consecutive blocking/auth failures, then cool down.
+
+    All state reads and transitions are serialized by a re-entrant lock, so a
+    breaker instance shared across worker threads admits at most one half-open
+    probe and never loses failure counts to a race.
+    """
 
     def __init__(
         self,
@@ -152,6 +158,7 @@ class CircuitBreaker:
         self._cooldown = timedelta(seconds=cooldown_seconds)
         self._clock: Clock = clock or utc_now
         self._sleeper: Sleeper = sleeper or (lambda _s: None)
+        self._lock = threading.RLock()
         self._state = CircuitState.CLOSED
         self._consecutive_failures = 0
         self._opened_at: datetime | None = None
@@ -160,10 +167,11 @@ class CircuitBreaker:
     @property
     def state(self) -> CircuitState:
         """Current breaker state (recomputed lazily when OPEN cools down)."""
-        if self._state is CircuitState.OPEN and self._cooled_down():
-            self._state = CircuitState.HALF_OPEN
-            self._half_open_probe_in_flight = False
-        return self._state
+        with self._lock:
+            if self._state is CircuitState.OPEN and self._cooled_down():
+                self._state = CircuitState.HALF_OPEN
+                self._half_open_probe_in_flight = False
+            return self._state
 
     def _cooled_down(self) -> bool:
         assert self._opened_at is not None
@@ -171,24 +179,26 @@ class CircuitBreaker:
 
     def before_request(self) -> None:
         """Gate a request: fast-fail when OPEN, allow one probe when HALF_OPEN."""
-        current = self.state
-        if current is CircuitState.OPEN:
-            raise CircuitOpenError("circuit is open: rejecting request to protect target")
-        if current is CircuitState.HALF_OPEN:
-            if self._half_open_probe_in_flight:
-                raise CircuitOpenError("circuit is half-open: probe already in flight")
-            self._half_open_probe_in_flight = True
+        with self._lock:
+            current = self.state
+            if current is CircuitState.OPEN:
+                raise CircuitOpenError("circuit is open: rejecting request to protect target")
+            if current is CircuitState.HALF_OPEN:
+                if self._half_open_probe_in_flight:
+                    raise CircuitOpenError("circuit is half-open: probe already in flight")
+                self._half_open_probe_in_flight = True
 
     def record_result(self, *, status: int | None, auth_failure: bool = False) -> None:
         """Fold a response outcome into the breaker (reset or trip)."""
         blocking = (status is not None and is_breaker_status(status)) or auth_failure
-        if blocking:
-            self._consecutive_failures += 1
-            if self._state is CircuitState.HALF_OPEN or self._consecutive_failures >= self._threshold:
-                self._trip()
-        else:
-            # A successful probe closes the breaker; any success resets counters.
-            self._reset()
+        with self._lock:
+            if blocking:
+                self._consecutive_failures += 1
+                if self._state is CircuitState.HALF_OPEN or self._consecutive_failures >= self._threshold:
+                    self._trip()
+            else:
+                # A successful probe closes the breaker; any success resets counters.
+                self._reset()
 
     def _trip(self) -> None:
         self._state = CircuitState.OPEN
