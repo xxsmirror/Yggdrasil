@@ -1,8 +1,31 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 9B：冷层 Parquet(Zstd) 两阶段原子归档、静动分离、多分辨率降采样（Rollup）与 Mimir 水位线契约** — **DONE — awaiting user confirmation to commit.**
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
+- Active Stage: **Slice 10A：文档自同步引擎（ygg docs sync）、跨窗口架构地图与 Windows 后台定时脚本** — **DONE — awaiting user confirmation to commit.**
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已提交（`cbea42b`）；Slice 10A 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
+
+## Slice 10A Completion Record（文档自同步引擎 + 跨窗口复活卡 + Windows 定时采集）
+- **1. 文档自同步引擎与 CLI `ygg docs sync`（`src/yggdrasil/runtime/docs_sync.py` 新增，`cli.py` 注册）**
+  - 纯 Python 生成函数零新增外部依赖（仅用核心已有 `typer`/`yaml` 与标准库）：`render_cli_reference(app=None)` 反射 `typer` 命令树（`get_command` 递归遍历子命令，列出全部命令/子命令/位置参数/选项/默认值/帮助说明，选项统一长横线在前排序保证跨环境确定性），头部注明“由 `ygg docs sync` 自动生成，勿手改”。兼容当前 Conda `Yggdrasil` 环境的 `typer 0.29.5`（该版本不依赖外部 `click` 包，已用 `param_type_name`/`opts` 鸭子类型反射兼容 Click 系 Typer）。
+  - `render_sites_catalog(sites_dir, policy=None)` 按字面 `sites/*/manifest.yaml`（共 12 个，含 `_template` 与 `target_*` 靶站）经 `load_manifest` 校验加载，表格列出 `site_id`、`mode`、`proxy_mode`、`workers`、`requests_per_minute`、启用/禁用定时 `actions`（含 worker）与周期（秒数+人类可读后缀）；并从 `StoragePolicy()`/`BUILTIN_POLICIES`/`DEFAULT_SCHEMA_BINDINGS` 生成三档生命周期策略摘要表（`hot_days`/`warm_days`/`cold_mode`/特性/绑定 schema）与全局空间保护参数、覆盖优先级。
+  - `sync_documents(...)` 返回 `list[DocSyncItem]`（`changed` 表示磁盘原文与生成内容不一致）；默认 `newline="\n"` 写盘，幂等可重复运行。
+  - CLI 注册 `ygg docs sync [--check] [--docs-dir DIR]`：默认覆盖写出两份文档并打印 `updated`/`unchanged`；`--check` 不写任何文件，一致退出码 0 打印 `[ok]`/`documentation is up to date`，不一致退出码 1 并明确提示运行 `ygg docs sync`。复用全局 `--sites-dir`（`--data-dir` 仅为根回调通用逻辑，不触碰业务数据库）。
+- **2. 跨窗口复活卡 `docs/ARCHITECTURE_MAP.md`（新增，实测 53 行 ≤150 行红线）**
+  - 四块齐备：① 顶层目录职责与隔离红线表（含 `contracts`/`capabilities`/`storage`/`runtime`/`exporter`/`sites`/`.ygg_data` 与单向依赖链）；② 完整端到端数据流（Scheduler 时间桶幂等派单 → Watch/Graph/Media 租约与并发限速/快照/差分派单 → SQLite 热库 → 三阶段原子 Parquet 冷湖+实体名片+`manifest.json` 水位线 → Mimir 按水位线只读拼接、禁 glob 孤儿文件）；③ 反直觉避坑录（平台目录+action 子文件、`proxy_mode: direct` 三重绕代理、裸 `ArtifactStore` 与 CLI 压缩作用域分离、`pyarrow` 懒加载与 `ygg-export` 白名单拷贝边界、`entity_latest` 防误报、非完整自然日 Rollup 保护及数值口径、CLI/ruff 细节）；④ 项目文档导航表（`PLUGIN_API.md`/`LAKE_CONTRACT.md`/`MIGRATION.md`/两份自动表/`HANDOFF.md` 等）。文件中已注明仓库入口规则文件为 `AGENTS.md`。
+- **3. `README.md` 瘦身与入口规则文件固化**
+  - `README.md` 由 147 行精简至 76 行：项目简介、安装、日常最常用命令（去掉冗长 flag 清单，引导查 `docs/CLI_REFERENCE.md` 与 `SITES_CATALOG.md`）、Windows 定时脚本用法、`ygg-export` 两行示例、文档导航表与测试命令。
+  - **入口规则文件 `AGENTS.md`（原 `AGENT.md` 已按用户要求 `git mv` 重命名并单独提交 `chore(docs): rename AGENT.md to AGENTS.md for cross-project consistency`，纯重命名不含本切片功能改动）**：阅读顺序补充 `docs/ARCHITECTURE_MAP.md` 为第 8 项，并新增 `## Slice Completion Checklist（每个切片收尾检查清单）`，明确加入硬规则——凡新增/修改 CLI 命令、站点 manifest 或核心架构决策，收尾必须运行 `ygg docs sync` 并增量更新 `docs/ARCHITECTURE_MAP.md` 与 `HANDOFF.md`（另含 ruff/pytest/ARCHITECTURE_MAP 行数/不擅自 commit 勾选项）。
+- **4. Windows 无人值守定时采集脚本（`scripts/` 新增，均保存为 UTF-8 with BOM 以兼容 PS 5.1 中文解析）**
+  - `scripts/run_daily_collect.ps1`：`Find-YggdrasilPython` 三级回退定位 Conda `Yggdrasil` 环境 `python.exe`（`conda env list --json` → conda 路径向上回溯 → 常见默认安装路径/`CONDA_EXE`），不依赖终端预激活；读取仓库 `.env`（支持引号与 `export ` 前缀），未设 `YGG_HTTP_PROXY` 时默认 `http://127.0.0.1:7897`（同时兜底 `YGG_HTTPS_PROXY`）；设置 `PYTHONIOENCODING=utf-8`，依次经 `Start-Process` 执行 `schedule run --once` 与 `run --worker watch -c 4`（`-Maintenance` 追加 `storage archive` 与 `storage gc`），stdout/stderr 经临时文件读取后统一以 UTF-8 无 BOM 追加写入 `<数据目录>/logs/daily.log`（默认 `.ygg_data/logs/daily.log`，避免 PS 5.1 原生 `>>` 混用 UTF-16 编码），保留非零失败退出码。
+  - `scripts/install_scheduled_task.ps1`：在当前用户任务计划程序注册 `Yggdrasil-DailyCollect`（默认每天 `12:00`，`-Time` 严格校验 `HH:mm`，可选 `-Maintenance`，`-Uninstall` 卸载），支持标准 `-WhatIf` 预演；使用当前用户 Interactive 令牌（无需存密码、可访问会话内 `127.0.0.1` 本地代理）+ `-WindowStyle Hidden` 后台运行。
+  - `docs/MIGRATION.md` 新增第 4 节说明定时脚本用法与注册/卸载命令。
+- **5. 测试与验证（Conda env `Yggdrasil`：`E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe`）**
+  - 新增 `tests/runtime/test_docs_sync.py`（7 个用例，全离线、全部基于 `tmp_path` 隔离）：仓库两份文档实时防漂移守卫、`ARCHITECTURE_MAP.md` 行数与必备要素断言、CLI 写入→`--check` 通过→改 manifest/`--check` 非零且不写盘→恢复闭环、自定义 Typer 命令/参数/选项反射、仅改 CLI 时只判 `CLI_REFERENCE.md` 漂移、`StoragePolicy` 自定义值透传、`.ps1` BOM 与关键步骤静态检查。
+  - 已运行 `python -m yggdrasil docs sync`（首次生成两份文档）与 `python -m yggdrasil docs sync --check`（`[ok]` 全通过）。
+  - `ruff check src sites tests` → **All checks passed!**
+  - `pytest -q`（工作区内 TEMP/`--basetemp` 规避系统 Temp ACL）→ **319 passed in ~34.4s**（基线 312 + 新增 7，含 AST 审计与 `ygg-export` 黑盒冒烟）。验证后已删除工作区临时 `.tmp_pytest/`。
+  - PowerShell 验证：`Parser::ParseFile` 两脚本 **0 语法错误**；`Find-YggdrasilPython` 实测返回 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe`；`Start-Process` 运行 `-m yggdrasil --help` 返回 `ExitCode=0` 且输出含 `docs`；`install_scheduled_task.ps1 -WhatIf` 正常预览、`25:99` 非法时间拒绝退出码 1。**未在用户真实系统注册计划任务，也未运行真实联网采集或触碰真实 `.ygg_data` 数据。**
+- Scope respected：`sites/`、`exporter/`、`storage/`、`contracts/`、`capabilities/`、`pyproject.toml` 零改动，`ygg-export` 最小拷贝清单未变；未执行 Git 提交。
 
 ## Slice 9B Completion Record（冷层 Parquet 两阶段归档 + 静动分离 + Rollup + Mimir 契约）
 - **1. 数据湖清单与原子单调水位线（`src/yggdrasil/storage/manifest.py`，纯 stdlib）**

@@ -119,3 +119,21 @@ ygg site list
 5. **数据目录路径与 WAL 拷贝**：
    - 路径建议写 `.ygg_data`（相对仓库）或显式 Windows 路径 `$env:YGG_DATA_DIR = "D:\ygg_data"`，避免写 Git Bash 的 `/e/...` 路径给原生 Python。
    - 迁移 `.ygg_data/` 前先停 Worker；不要在两个机器上同时把 `.ygg_data` 放在同一个网盘同步目录里并发写 SQLite。
+
+## 4. Windows 无人值守定时采集
+
+仓库自带 PowerShell 脚本（无需预先激活 Conda，脚本自动定位 `Yggdrasil` 环境的 `python.exe`）：
+
+- `scripts/run_daily_collect.ps1`：读取仓库根目录 `.env`（未配置 `YGG_HTTP_PROXY` 时默认代理 `http://127.0.0.1:7897`），依次静默执行 `schedule run --once` 与 `run --worker watch -c 4`，日志追加到 `<数据目录>/logs/daily.log`（默认 `.ygg_data/logs/daily.log`）；加 `-Maintenance` 顺带执行 `storage archive` 与 `storage gc`。
+- `scripts/install_scheduled_task.ps1`：在当前用户任务计划程序注册每日任务，默认每天 `12:00` 执行 `run_daily_collect.ps1`：
+
+```powershell
+# 一键注册（默认每天 12:00；可用 -Time 自定义，加 -Maintenance 让定时任务顺带归档与 GC）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_scheduled_task.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_scheduled_task.ps1 -Time "08:30" -Maintenance
+
+# 卸载定时任务
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_scheduled_task.ps1 -Uninstall
+```
+
+迁机后如需定时采集，在新机器仓库根目录重新运行一次 `install_scheduled_task.ps1` 即可（脚本使用当前用户交互式令牌运行，无需保存密码，且能访问当前会话的 `127.0.0.1` 本地代理）。

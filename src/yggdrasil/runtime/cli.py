@@ -42,6 +42,8 @@ schedule_app = typer.Typer(help="Periodic task dispatch.", no_args_is_help=True)
 app.add_typer(schedule_app, name="schedule")
 storage_app = typer.Typer(help="Storage stats and lifecycle GC.", no_args_is_help=True)
 app.add_typer(storage_app, name="storage")
+docs_app = typer.Typer(help="Auto-generated documentation from code facts.", no_args_is_help=True)
+app.add_typer(docs_app, name="docs")
 
 # Module-level config populated by the root callback (single-process CLI).
 _state: dict[str, Path] = {"data_dir": Path(".ygg_data"), "sites_dir": Path("sites")}
@@ -640,6 +642,41 @@ def storage_gc(
         typer.echo("  vacuum warnings:")
         for err in report.vacuum_errors:
             typer.echo(f"    {err}")
+
+
+@docs_app.command("sync")
+def docs_sync_cmd(
+    check: bool = typer.Option(
+        False, "--check", help="Verify docs match code facts without writing; exit 1 on drift."
+    ),
+    docs_dir: Path | None = typer.Option(
+        None, "--docs-dir", help="Output docs directory (default: repository docs/)."
+    ),
+) -> None:
+    """Generate docs/CLI_REFERENCE.md and docs/SITES_CATALOG.md from code facts."""
+    from yggdrasil.runtime.docs_sync import sync_documents
+
+    items = sync_documents(
+        docs_dir=docs_dir,
+        sites_dir=_state["sites_dir"],
+        check=check,
+    )
+    if check:
+        stale = [item for item in items if item.changed]
+        for item in items:
+            if item.changed:
+                typer.echo(f"[stale] {item.path}")
+            else:
+                typer.echo(f"[ok] {item.path} is up to date")
+        if stale:
+            typer.echo("documentation drift detected; run `ygg docs sync` to regenerate")
+            raise typer.Exit(code=1)
+        typer.echo("documentation is up to date")
+        return
+
+    for item in items:
+        state_text = "updated" if item.changed else "unchanged"
+        typer.echo(f"{state_text}: {item.path}")
 
 
 if __name__ == "__main__":
