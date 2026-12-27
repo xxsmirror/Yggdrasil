@@ -1,0 +1,32 @@
+site_id: weread
+name: WeRead
+version: "1.0"
+mode: full
+proxy_mode: direct
+workers: [watch]
+capabilities: [http, rate_limit, retry, artifact_writer]
+external_bins: []
+rate_limit:
+  requests_per_minute: 12
+  max_concurrency: 1
+default_sinks: [json]
+export:
+  entry_worker: watch
+  entry_action: poll_rising
+  default_sink: json
+  extra_assets: []
+schedules:
+  - action: poll_rising
+    worker: watch
+    interval_seconds: 86400
+    target_url: "https://weread.qq.com/web/bookListInCategory/rising?rank=1"
+    params:
+      board: rising
+    enabled: true
+  - action: poll_all
+    worker: watch
+    interval_seconds: 86400
+    target_url: "https://weread.qq.com/web/bookListInCategory/all?rank=1"
+    params:
+      board: all
+    enabled: true
