@@ -1,0 +1,28 @@
+site_id: bilibili
+name: bilibili
+version: "1.0"
+mode: full
+proxy_mode: direct
+workers: [watch]
+capabilities: [http, rate_limit, retry, artifact_writer]
+external_bins: []
+rate_limit:
+  requests_per_minute: 10
+  max_concurrency: 1
+default_sinks: [json]
+export:
+  entry_worker: watch
+  entry_action: poll_popular
+  default_sink: json
+  extra_assets: []
+schedules:
+  - action: "poll_popular"
+    worker: watch
+    interval_seconds: 86400
+    target_url: "https://api.bilibili.com/x/web-interface/popular?ps=20&pn=1"
+    params: {"board": "popular"}
+  - action: "poll_ranking"
+    worker: watch
+    interval_seconds: 86400
+    target_url: "https://api.bilibili.com/x/web-interface/ranking/v2?rid=0&type=all"
+    params: {"board": "ranking_all"}
