@@ -45,6 +45,7 @@ FORBIDDEN_YGG: dict[str, frozenset[str]] = {
             "yggdrasil.runtime",
             "yggdrasil.exporter",
             "yggdrasil.testing",
+            "yggdrasil.ui",
         }
     ),
     "capabilities": frozenset(
@@ -53,6 +54,7 @@ FORBIDDEN_YGG: dict[str, frozenset[str]] = {
             "yggdrasil.runtime",
             "yggdrasil.exporter",
             "yggdrasil.testing",
+            "yggdrasil.ui",
         }
     ),
     "storage": frozenset(
@@ -61,9 +63,13 @@ FORBIDDEN_YGG: dict[str, frozenset[str]] = {
             "yggdrasil.runtime",
             "yggdrasil.exporter",
             "yggdrasil.testing",
+            "yggdrasil.ui",
         }
     ),
-    "runtime": frozenset({"yggdrasil.exporter", "yggdrasil.testing"}),
+    "runtime": frozenset(
+        {"yggdrasil.exporter", "yggdrasil.testing", "yggdrasil.ui"}
+    ),
+    "exporter": frozenset({"yggdrasil.ui"}),
     "sites": frozenset(
         {
             "yggdrasil.capabilities",
@@ -71,10 +77,15 @@ FORBIDDEN_YGG: dict[str, frozenset[str]] = {
             "yggdrasil.runtime",
             "yggdrasil.exporter",
             "yggdrasil.testing",
+            "yggdrasil.ui",
         }
     ),
+    "ui": frozenset({"yggdrasil.exporter", "yggdrasil.testing"}),
     "site_tests": frozenset(),
 }
+
+# Optional web-console dependencies that must never leak into core/plugin/export layers.
+WEB_ONLY_ROOTS: frozenset[str] = frozenset({"fastapi", "starlette"})
 
 WORKERS = frozenset({"watch", "graph", "media"})
 WORKER_RE = re.compile(r"src/yggdrasil/runtime/workers/([^/]+)/")
@@ -102,6 +113,8 @@ def _layer_for_rel(rel: str) -> str | None:
         return "storage"
     if rel.startswith("src/yggdrasil/runtime/"):
         return "runtime"
+    if rel.startswith("src/yggdrasil/ui/"):
+        return "ui"
     if rel.startswith("src/yggdrasil/exporter/"):
         return "exporter"
     if rel.startswith("sites/") and "/tests/" in rel:
@@ -143,8 +156,35 @@ def scan_source(source: str, layer: str, rel: str = "<string>") -> list[Violatio
         violations.append(Violation(rel, exc.lineno or 0, f"SyntaxError: {exc.msg}"))
         return violations
 
+    func_spans = [
+        (n.lineno, n.end_lineno)
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        and n.end_lineno is not None
+    ]
+
     for mod, lineno in _imported_modules(tree):
         root = mod.split(".")[0]
+        in_function = any(start <= lineno <= end for start, end in func_spans)
+
+        # --- Optional local web console isolation ---
+        if layer != "ui":
+            if root in WEB_ONLY_ROOTS:
+                violations.append(
+                    Violation(
+                        rel,
+                        lineno,
+                        f"{layer} must not import {mod} (only yggdrasil.ui may use it)",
+                    )
+                )
+            elif root == "uvicorn" and (layer != "runtime" or not in_function):
+                violations.append(
+                    Violation(
+                        rel,
+                        lineno,
+                        f"{layer} must not import {mod} outside lazy CLI function scope",
+                    )
+                )
 
         # --- Internal yggdrasil imports ---
         if root == "yggdrasil":

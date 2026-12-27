@@ -182,3 +182,50 @@ def test_submodule_imports_of_forbidden_packages_are_caught() -> None:
         rel="sites/demo/connector.py",
     )
     assert len(v) == 1
+
+
+def test_non_ui_layers_must_not_import_yggdrasil_ui() -> None:
+    """Core, runtime, exporter and plugins must never import the optional UI package."""
+    src = (
+        "import yggdrasil.ui\n"
+        "from yggdrasil.ui import app\n"
+        "from yggdrasil.ui.service import list_sites\n"
+    )
+    for layer, rel in (
+        ("contracts", "src/yggdrasil/contracts/a.py"),
+        ("capabilities", "src/yggdrasil/capabilities/http.py"),
+        ("storage", "src/yggdrasil/storage/gc.py"),
+        ("runtime", "src/yggdrasil/runtime/cli.py"),
+        ("exporter", "src/yggdrasil/exporter/planner.py"),
+        ("sites", "sites/demo/connector.py"),
+    ):
+        v = _scan(src, layer, rel=rel)
+        assert len(v) == 3, f"{layer} must reject yggdrasil.ui imports: {v}"
+
+
+def test_non_ui_layers_must_not_import_fastapi_or_starlette() -> None:
+    src = "import fastapi\nfrom starlette.responses import HTMLResponse\n"
+    for layer in ("contracts", "capabilities", "storage", "runtime", "exporter", "sites"):
+        v = _scan(src, layer)
+        assert len(v) == 2
+        # Even lazy function-scope fastapi imports are forbidden outside yggdrasil.ui.
+        v_lazy = _scan("def f():\n    import fastapi\n", layer)
+        assert len(v_lazy) == 1
+
+
+def test_uvicorn_import_boundary() -> None:
+    """uvicorn is forbidden in non-ui layers except function-lazy CLI startup in runtime."""
+    assert len(_scan("import uvicorn\n", "runtime")) == 1
+    assert _scan("def ui():\n    import uvicorn\n", "runtime") == []
+    for layer in ("contracts", "capabilities", "storage", "exporter", "sites"):
+        assert len(_scan("def f():\n    import uvicorn\n", layer)) == 1
+
+
+def test_ui_layer_may_import_fastapi_and_reuse_core() -> None:
+    src = (
+        "import fastapi\n"
+        "import uvicorn\n"
+        "from yggdrasil.runtime.site_test import run_site_test\n"
+        "from yggdrasil.storage.gc import collect_storage_stats\n"
+    )
+    assert _scan(src, "ui", rel="src/yggdrasil/ui/app.py") == []

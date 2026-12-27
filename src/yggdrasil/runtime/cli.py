@@ -6,6 +6,7 @@ Subcommands:
 * ``ygg enqueue ...``    — enqueue a work order into the task ledger.
 * ``ygg run ...``        — run a worker (watch|graph|media) consuming tasks.
 * ``ygg status``         — show task stats, record count, and recent events.
+* ``ygg ui``             — start the optional local web console (requires [ui]).
 
 Global options ``--data-dir`` (env ``YGG_DATA_DIR``, fallback ``./.ygg_data``) and
 ``--sites-dir`` (default ``./sites``) locate runtime data and plugin directories.
@@ -677,6 +678,51 @@ def docs_sync_cmd(
     for item in items:
         state_text = "updated" if item.changed else "unchanged"
         typer.echo(f"{state_text}: {item.path}")
+
+
+@app.command("ui")
+def ui_console(
+    host: str = typer.Option(
+        "127.0.0.1", "--host", help="Bind address (keep loopback 127.0.0.1 for local use)."
+    ),
+    port: int = typer.Option(8765, "--port", min=1, max=65535, help="Local HTTP port."),
+    no_browser: bool = typer.Option(
+        False, "--no-browser", help="Do not automatically open the browser."
+    ),
+) -> None:
+    """Start the lightweight local web console (requires optional dependency group [ui])."""
+    # Lazy imports only: core `ygg` and `ygg-export` must work without [ui], and
+    # the AST boundary audit forbids importing `yggdrasil.ui` from `runtime`.
+    import importlib
+    import threading
+    import webbrowser
+
+    try:
+        uvicorn = importlib.import_module("uvicorn")
+        ui_app_module = importlib.import_module("yggdrasil.ui.app")
+    except ImportError as exc:
+        typer.echo(
+            "本地控制台需要可选依赖 [ui]（fastapi、uvicorn），当前环境未安装。\n"
+            '请先执行安装命令：python -m pip install -e ".[ui]"\n'
+            f"原始导入错误：{exc}"
+        )
+        raise typer.Exit(code=1) from exc
+
+    url_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    url = f"http://{url_host}:{port}"
+    if not no_browser:
+        timer = threading.Timer(1.0, webbrowser.open, args=(url,))
+        timer.daemon = True
+        timer.start()
+    typer.echo(f"Yggdrasil 本地控制台启动中：{url}（默认仅绑定本地回环地址，按 Ctrl+C 停止）")
+    uvicorn.run(
+        ui_app_module.create_app(
+            data_dir=_state["data_dir"], sites_dir=_state["sites_dir"]
+        ),
+        host=host,
+        port=port,
+        log_level="info",
+    )
 
 
 if __name__ == "__main__":

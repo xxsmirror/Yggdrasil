@@ -20,11 +20,12 @@
 | --- | --- | --- | --- |
 | `http` | `httpx`（`httpx`）、`curl-cffi`（`curl_cffi`） | `ctx.http` 常规请求（httpx）与 TLS 指纹伪装 `impersonate="chrome"`（curl_cffi） | 基础存储/差分/策略/GC 仍可用；真实 HTTP 采集需安装 `[http]` |
 | `excel` | `openpyxl`（`openpyxl`） | `ExcelSink` 写出 `.xlsx` | CSV/JSONL/Markdown Sink 不受影响；仅在使用 ExcelSink 时提示缺包 |
-| `lake` | `pyarrow`（`pyarrow`）、`zstandard`（`zstandard`） | `pyarrow`：冷层 Parquet 湖仓读写（后续湖仓能力）；`zstandard`：原始快照透明 `.zst` 压缩与读取（`ygg run` 默认启用压缩；Python 侧可传 `ArtifactStore(..., compress=True)` 或设 `YGG_ARTIFACT_COMPRESS=1`） | `pyarrow` 不影响快照压缩；缺 `zstandard` 时 `ArtifactStore` **优雅回退原样落盘**（不压缩、不报错），设 `YGG_ARTIFACT_COMPRESS=0` 也可强制关闭压缩；既有 `.zst` 文件需装回 `zstandard` 才能解压读取 |
+| `lake` | `pyarrow`（`pyarrow`）、`zstandard`（`zstandard`） | `pyarrow`：冷层 Parquet 湖仓读写与冷湖归档；`zstandard`：原始快照透明 `.zst` 压缩与读取（`ygg run` 默认启用压缩；Python 侧可传 `ArtifactStore(..., compress=True)` 或设 `YGG_ARTIFACT_COMPRESS=1`） | `pyarrow` 不影响快照压缩；缺 `zstandard` 时 `ArtifactStore` **优雅回退原样落盘**（不压缩、不报错），设 `YGG_ARTIFACT_COMPRESS=0` 也可强制关闭压缩；既有 `.zst` 文件需装回 `zstandard` 才能解压读取 |
+| `ui` | `fastapi`（`fastapi`）、`uvicorn`（`uvicorn`） | 温润米纸风本地网页控制台 `ygg ui`（存储观测、一键采集/GC/归档、单站隔离体检、榜单只读浏览、异常任务查看） | 仅 `ygg ui` 需要；未安装时执行 `ygg ui` 会友好提示运行 `python -m pip install -e ".[ui]"` 并以退出码 1 退出，其余 CLI 与 `ygg-export` 完全不受影响；冷湖归档另需 `[lake]` |
 | `browser` | `playwright`（`playwright`） | 动态页面渲染采集（`browser` 能力） | 仅声明 `browser` 的站点需要；声明 `browser` 的插件懒加载检查 |
 | `media` | `yt-dlp`（`yt_dlp`） | 外部音视频下载器场景（配合 `external_bins`） | 普通流式下载（基于 `ctx.http.stream_get`）不依赖 `yt-dlp` |
 | `dev` | `pytest`、`ruff` | 离线测试与代码规范检查 | 仅开发/验收机器需要 |
-| `all`（汇总组） | 汇总 `http`、`excel`、`lake`、`dev` 的全部包 | 本机完整日常开发与采集环境一键安装 | 不含重型 `browser` / `media`（按需另装 `.[browser,media]`） |
+| `all`（汇总组） | 汇总 `http`、`excel`、`lake`、`ui`、`dev` 的全部包 | 本机完整日常开发与采集环境一键安装 | 不含重型 `browser` / `media`（按需另装 `.[browser,media]`） |
 
 > 安装任何可选组都只需在 extras 位置声明，例如：`python -m pip install -e ".[http,lake,dev]"`。
 
@@ -137,3 +138,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_scheduled_
 ```
 
 迁机后如需定时采集，在新机器仓库根目录重新运行一次 `install_scheduled_task.ps1` 即可（脚本使用当前用户交互式令牌运行，无需保存密码，且能访问当前会话的 `127.0.0.1` 本地代理）。
+
+## 5. 本地网页控制台与桌面一键启动（`[ui]`）
+
+安装（已装 `.[all]` 则默认包含）：
+
+```powershell
+python -m pip install -e ".[ui]"
+```
+
+三种启动方式（默认地址均为 `http://127.0.0.1:8765`）：
+
+1. **CLI 直接启动**：`ygg ui`（或 `python -m yggdrasil ui`），启动约 1 秒后自动用默认浏览器打开页面；可选 `--host`（默认 `127.0.0.1`）、`--port`、`--no-browser`。
+2. **PowerShell 脚本启动**：`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch_ui.ps1`（支持 `-Port 8765`、`-NoBrowser`）。脚本自动定位 Conda `Yggdrasil` 环境 `python.exe`（含无预激活终端下的注册表 PATH 回退），读取 `.env` 并在未配置代理时默认使用 `http://127.0.0.1:7897`，切换工作目录到仓库根目录后前台运行。
+3. **桌面快捷方式双击启动**（指向 `launch_ui.ps1` 并带 `-NoExit` 保留窗口，方便看日志与停止服务）：
+
+```powershell
+# 创建桌面快捷方式「Yggdrasil 控制台.lnk」（先加 -WhatIf 可预演不落盘）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1
+
+# 移除桌面快捷方式（同样支持 -WhatIf）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1 -Remove
+```
+
+注意事项：
+- 快捷方式内记录的是脚本的**绝对路径**；仓库目录迁移后请在新位置重新运行一次 `create_desktop_shortcut.ps1` 覆盖更新。
+- 控制台默认只绑定本地回环地址 `127.0.0.1`，请勿改为 `0.0.0.0` 暴露到局域网（页面无鉴权，仅供本机使用）。
+- 「一键全站采集」有非阻塞互斥锁防并发重入；单站「体检」走临时隔离库不污染正式任务台账；热库与任务列表只读查询使用 `PRAGMA query_only = ON`；「冷湖归档」需同时安装 `[lake]`（缺 `pyarrow` 时按钮结果条会直接给出 `.[lake]` 安装提示）。

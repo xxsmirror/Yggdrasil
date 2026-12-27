@@ -1,8 +1,44 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 10A：文档自同步引擎（ygg docs sync）、跨窗口架构地图与 Windows 后台定时脚本** — **DONE — awaiting user confirmation to commit.**
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已提交（`cbea42b`）；Slice 10A 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
+- Active Stage: **Slice 10B：轻量本地控制台 `ygg ui` 与 Windows 桌面一键启动快捷方式（含“去黑话、说人话”文案优化）** — **DONE — committed to Git (confirmed by user).**
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已提交（`cbea42b`）；Slice 10A 已提交（`2a2cdc2`）；Slice 10B 已实现、全量验证并经用户确认后提交 Git（含本机体验后的文案二次优化）。下一切片待用户指定。
+- Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`。控制台前端文案为纯静态文件，改动后浏览器 **Ctrl + F5** 即生效，无需重启 `ygg ui`。
+
+## Slice 10B Completion Record（轻量本地控制台 ygg ui + Windows 桌面一键启动）
+- **1. 依赖分组与轻量化红线（`pyproject.toml`）**
+  - 新增可选组 `ui = ["fastapi>=0.115", "uvicorn>=0.30"]` 并纳入 `[all]` 汇总组；核心 `dependencies` 仍为 `pydantic`/`pyyaml`/`typer` 不变；`[tool.setuptools.package-data]` 声明 `yggdrasil.ui = ["static/*.html"]`。
+  - 已在 Conda `Yggdrasil` 环境实测安装 `fastapi 0.169.0` 与 `uvicorn 0.58.0`（连同 starlette 1.11.2 等）；`ygg-export` 白名单零改动、测试断言其 `plan` 不含 `ui` 目录或 `fastapi`/`uvicorn`。
+- **2. 本地控制台后端（`src/yggdrasil/ui/` 新增）**
+  - `service.py`（纯 Python，零 fastapi/uvicorn import）严格复用底座：
+    - `list_sites` 经 `load_manifest` 汇总 `site_id/name/mode/proxy_mode/requests_per_minute/schedules/actions/default_action`；
+    - `test_site` 复用 `run_site_test`（临时隔离库、不污染正式任务/记录库，快照落 `<data_dir>/artifacts`），返回耗时、`record_count`、前 5 条 `preview`、`artifact_paths` 与 `error`；
+    - `query_records` / `query_tasks` 只读打开已存在的 `records.db`/`tasks.db`（`PRAGMA query_only = ON` + `busy_timeout`，文件不存在时不创建、不留 `-wal/-shm`），支持 `site_id`/`board`/`q`/`limit` 与 `status` 过滤并附带可选 `sites`/`boards` 列表（`app.py` 合并全部已注册站点）；
+    - `overview` 复用 `collect_storage_stats` 返回各层统计、`30 GiB` 预算占比、站点健康摘要、`task_counts` 与近期任务；
+    - `run_collect_once` 用模块级非阻塞 `threading.Lock` 防并发重入（运行中返回 `started=False, running=True` 提示），依次调用 `scheduler_tick`（schedule run --once）与 `run_worker_pool("watch", concurrency=4, max_tasks=1000)`（作用域 `YGG_ARTIFACT_COMPRESS=1` 自动恢复）并返回执行摘要；
+    - `run_gc` 复用 `run_storage_gc`、`run_archive` 懒加载 `run_storage_archive`（支持 `dry_run`，缺 `pyarrow` 时返回含 `python -m pip install -e ".[lake]"` 的清晰提示）。
+  - `app.py`：`create_app(data_dir, sites_dir)` 工厂绑定绝对路径（`app.state` 暴露），实现 `GET /`、`GET /api/overview`、`GET /api/sites`、`POST /api/sites/{site_id}/test`、`GET /api/records`、`GET /api/tasks`、`POST /api/actions/collect`、`POST /api/actions/gc`、`POST /api/actions/archive` 全部路由；关闭 docs/openapi 额外暴露面。
+- **3. 温润米纸实验台风单页（`static/index.html`，零外部 CDN/构建工具链）**
+  - 配色严格使用 `#F6F3EC` 米纸底、`#FCFBF7` 卡片白、`#E4DDD0` 暖灰边框、`#2B2926` 深炭墨字与铜绿/琥珀徽章，无纯黑与高饱和渐变。
+  - 4 大核心区域齐备：① 顶栏 + 立即采集全部站点 / 清理过期缓存 / 归档历史数据三个大按钮（loading 态、默认勾选的「先看效果（只预览，不真的删除或改动）」防误触开关、通知条）与热库/冷湖/原始快照/30GB 预算进度卡片；② 站点表格（国内直连/走代理徽章、动作下拉、「体检」右侧滑出抽屉展示耗时、状态、前 5 条预览与快照完整路径）；③ 最新榜单浏览器（站点/榜单下拉 + 240ms 防抖关键词即时搜索，标题外链直达原网页，展示指标/摘要/标签）；④ 最近任务与报错（异常任务暖红底色 + 中文红徽标「重试中/彻底失败」+ 报错原因，支持中文状态筛选）。所有插值经 `esc` 转义，外链仅放行 http(s)。
+  - **文案二次优化（“去黑话、说人话”，用户本机体验后要求，已同步进 `test_ui_app.py` 断言）**：主标题 `Yggdrasil · 个人数据台`、副标题 `多平台数据自动采集与本地归档控制台`；移除命令行公式与 `空间回收 GC`/`冷湖归档`/`死信`/`待重试` 等术语，改三栏白话说明卡与 `排队中`/`执行中`/`重试中`/`彻底失败`/`已完成`（API 参数值不变）；右上角新增 `? 使用说明` 弹窗（解释维护按钮安全边界、热库/冷湖/快照含义、体检隔离性与原始快照排错法）。优化后复验 `ruff`、`docs sync --check`、全量 `pytest`（340 passed）全绿。
+- **4. CLI 与 Windows 桌面启动脚本**
+  - `cli.py` 注册 `ygg ui [--host 127.0.0.1] [--port 8765] [--no-browser]`：函数内用 `importlib.import_module("uvicorn")` 与 `importlib.import_module("yggdrasil.ui.app")` 延迟加载（`runtime` AST 零 `yggdrasil.ui` import 语句），未装 `[ui]` 捕获 `ImportError` 输出 `python -m pip install -e ".[ui]"` 并退出码 1；默认经 daemon `threading.Timer(1.0, webbrowser.open, ...)` 自动开浏览器后 `uvicorn.run(app, host=..., port=...)`。
+  - `tests/architecture/_linter.py`：新增 `ui` 层映射（`ui` 禁 import `exporter`/`testing`），`contracts`/`capabilities`/`storage`/`runtime`/`exporter`/`sites` 全部禁止 import `yggdrasil.ui`；非 `ui` 层一律禁 import `fastapi`/`starlette`（含函数内懒 import），`uvicorn` 除 `runtime` 函数内懒加载外全禁。新增 4 个正向/负向 AST 测试。
+  - `scripts/launch_ui.ps1`（UTF-8 BOM）：三级回退 + 注册表 User/Machine PATH 补充查找 Conda `Yggdrasil` `python.exe`（桌面无预激活双击场景可用），解析 `.env`、默认代理 `http://127.0.0.1:7897`，`Set-Location` 仓库根目录前台运行 `python -m yggdrasil ui --host 127.0.0.1 --port 8765`（支持 `-BindHost`/`-Port`/`-NoBrowser`）。
+  - `scripts/create_desktop_shortcut.ps1`（UTF-8 BOM）：`WScript.Shell` 创建 `Yggdrasil 控制台.lnk`（Target 为 `powershell.exe`，参数 `-NoProfile -NoExit -ExecutionPolicy Bypass -File launch_ui.ps1` 以保留窗口查看日志，WorkingDirectory 为仓库根目录，支持 `-WhatIf`、`-Remove` 及测试用 `-DesktopDir`）。
+- **5. 测试与验证（Conda env `Yggdrasil`：`E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe`）**
+  - 新增 `tests/ui/test_ui_app.py`（17 个离线用例，`TestClient` + `tmp_path` 覆盖全部要求路由、字段、筛选搜索、只读零 `-wal/-shm` 副作用、缺库不建库、mock 体检 7 条截断前 5 条、体检失败、GC dry-run 与真实清理、归档 dry-run 与模拟缺 `pyarrow` 提示、采集执行摘要与互斥锁防重入、缺 `uvicorn`/`yggdrasil.ui.app` 两种 CLI 友好报错、CLI 懒启动参数与浏览器开关、`pyproject` 与 `exporter` 边界、两脚本 BOM 与关键内容）及 4 个 AST 边界测试。
+  - `ygg docs sync` 已运行（`CLI_REFERENCE.md` updated，`SITES_CATALOG.md` unchanged）；两 `.ps1` 脚本经 `Parser::ParseFile` 校验 **0 语法错误** 且均为 UTF-8 BOM；`create_desktop_shortcut.ps1 -WhatIf` 正常预演，隔离 `-DesktopDir` 创建/移除 `.lnk` 实测通过，`Find-YggdrasilPython` 实测返回 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe`。
+  - 真实 uvicorn 服务冒烟：`create_app` 起在 `127.0.0.1:18765`，`/`、`/api/overview`、`/api/sites`（11 个非下划线站点）均返回 200 并干净关闭（未触碰真实 `.ygg_data`）。
+  - `ruff check src sites tests` → **All checks passed!**
+  - `pytest -q`（工作区内 TEMP/`--basetemp` 规避系统 Temp ACL）→ **340 passed**（基线 319 + 新增 21；唯一 warning 为 Starlette 1.11 `TestClient` 关于 httpx 上游弃用提示，不影响结果）。验证后已清理临时 `.tmp_pytest/`。
+- Scope respected：`sites/` 零改动；`exporter/`、`contracts/`、`storage/`、`capabilities/`、`runtime` 其他模块零改动（仅 `cli.py` 增量注册 `ui`）；核心默认依赖未变；测试未触碰真实桌面或真实 `.ygg_data`；Git 提交在用户本机验收后明确授权执行。
+
+### 用户本机双击验收方式
+1. 一键生成桌面快捷方式：在仓库根目录 PowerShell 执行 `powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1`（可先加 `-WhatIf` 预览）。
+2. 双击桌面「Yggdrasil 控制台.lnk」，或在仓库根目录运行 `ygg ui` / 右键运行 `scripts/launch_ui.ps1`，浏览器自动打开 `http://127.0.0.1:8765` 验收。
+3. 验收后如需删除桌面图标：`powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1 -Remove`。
 
 ## Slice 10A Completion Record（文档自同步引擎 + 跨窗口复活卡 + Windows 定时采集）
 - **1. 文档自同步引擎与 CLI `ygg docs sync`（`src/yggdrasil/runtime/docs_sync.py` 新增，`cli.py` 注册）**

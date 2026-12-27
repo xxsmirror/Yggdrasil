@@ -18,6 +18,7 @@ Yggdrasil — local-first modular web data acquisition infrastructure.
 | [`site`](#ygg-site) | Inspect and scaffold site plugins. |
 | [`status`](#ygg-status) | Show task status stats, total records, and the last 5 events. |
 | [`storage`](#ygg-storage) | Storage stats and lifecycle GC. |
+| [`ui`](#ygg-ui) | Start the lightweight local web console (requires optional dependency group [ui]). |
 
 **选项（Options）**
 
@@ -205,3 +206,15 @@ Roll up cold lake detail into monthly / daily summary Parquet tables.
 #### `ygg storage stats`
 
 Print disk usage, SQLite table rows, and record distributions per layer.
+
+### `ygg ui`
+
+Start the lightweight local web console (requires optional dependency group [ui]).
+
+**选项（Options）**
+
+| 选项 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--host` | 否 | `127.0.0.1` | Bind address (keep loopback 127.0.0.1 for local use). |
+| `--port` | 否 | `8765` | Local HTTP port. |
+| `--no-browser` | 否 | `False` | Do not automatically open the browser. |

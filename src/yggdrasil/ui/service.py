@@ -1,0 +1,533 @@
+"""Pure-Python service layer for the local web console.
+
+Zero FastAPI/uvicorn imports live here so the service functions can be reused
+and tested directly. Every capability delegates to the existing storage and
+runtime building blocks; read-only endpoints open SQLite with
+``PRAGMA query_only = ON`` and never create databases or leave ``-wal`` files.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+from yggdrasil.runtime.plugin_loader import load_manifest
+from yggdrasil.runtime.runner import run_worker_pool
+from yggdrasil.runtime.scheduler import tick as scheduler_tick
+from yggdrasil.runtime.site_test import run_site_test
+from yggdrasil.storage.gc import collect_storage_stats, format_bytes, run_storage_gc
+from yggdrasil.storage.policy import StoragePolicy
+from yggdrasil.storage.task_store import TaskStore
+
+BUDGET_BYTES = 30 * 1024**3
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+
+_TASK_STATUSES = (
+    "pending",
+    "leased",
+    "retry_wait",
+    "succeeded",
+    "dead_letter",
+    "cancelled",
+)
+_ACTIVE_TASK_STATUSES = frozenset({"pending", "leased"})
+_ERROR_TASK_STATUSES = frozenset({"retry_wait", "dead_letter"})
+
+# Module-level guard preventing concurrent full-site collection runs.
+_COLLECT_LOCK = threading.Lock()
+
+
+def _connect_readonly(db_path: Path) -> sqlite3.Connection:
+    """Open an existing SQLite DB read-only without leaving WAL/SHM files."""
+    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=5.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 5000;")
+    conn.execute("PRAGMA query_only = ON;")
+    return conn
+
+
+def _find_db(data_dir: Path, filename: str) -> Path | None:
+    for candidate in (data_dir / filename, data_dir / "db" / filename):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _extract_fields(data: dict[str, Any], entity_key: str, extracted_at: str) -> dict[str, Any]:
+    """Flatten ``Record.data`` into the ranking-browser column shape."""
+    tags = data.get("tags")
+    if tags is None:
+        norm_tags: list[Any] = []
+    elif isinstance(tags, list):
+        norm_tags = tags
+    else:
+        norm_tags = [tags]
+    title = data.get("title")
+    if title is None:
+        title = data.get("name")
+    url = data.get("url")
+    if url is None:
+        url = data.get("source_url")
+    summary = data.get("summary")
+    return {
+        "entity_key": entity_key,
+        "board": data.get("board"),
+        "rank": data.get("rank"),
+        "title": title,
+        "url": url,
+        "metric_name": data.get("metric_name"),
+        "metric_value": data.get("metric_value"),
+        "summary": summary,
+        "tags": norm_tags,
+        "extracted_at": extracted_at,
+    }
+
+
+def list_sites(sites_dir: str | Path) -> list[dict[str, Any]]:
+    """Return manifest summaries for all valid non-underscore site plugins."""
+    root = Path(sites_dir)
+    out: list[dict[str, Any]] = []
+    if not root.is_dir():
+        return out
+    for entry in sorted(root.iterdir()):
+        if not entry.is_dir() or entry.name.startswith("_"):
+            continue
+        if not (entry / "manifest.yaml").is_file():
+            continue
+        try:
+            m = load_manifest(root, entry.name)
+        except Exception:  # noqa: BLE001 - skip invalid plugins without failing UI
+            continue
+        actions: list[str] = []
+        for s in m.schedules:
+            if s.action not in actions:
+                actions.append(s.action)
+        if not actions and m.export.entry_action not in actions:
+            actions.append(m.export.entry_action)
+        default_action = m.schedules[0].action if m.schedules else m.export.entry_action
+        if default_action not in actions:
+            actions.insert(0, default_action)
+        out.append(
+            {
+                "site_id": m.site_id,
+                "name": m.name,
+                "mode": m.mode,
+                "proxy_mode": m.proxy_mode,
+                "requests_per_minute": m.rate_limit.requests_per_minute,
+                "max_concurrency": m.rate_limit.max_concurrency,
+                "workers": list(m.workers),
+                "schedules": [
+                    {
+                        "action": s.action,
+                        "worker": s.worker,
+                        "interval_seconds": s.interval_seconds,
+                        "enabled": s.enabled,
+                    }
+                    for s in m.schedules
+                ],
+                "actions": actions,
+                "default_action": default_action,
+            }
+        )
+    return out
+
+
+def test_site(
+    site_id: str,
+    action: str | None = None,
+    *,
+    sites_dir: str | Path = "sites",
+    data_dir: str | Path = ".ygg_data",
+) -> dict[str, Any]:
+    """Run an isolated single-site check via ``run_site_test`` (never touches prod DBs)."""
+    started = time.perf_counter()
+    try:
+        report = run_site_test(
+            site_id,
+            action=action,
+            sites_dir=Path(sites_dir),
+            data_dir=Path(data_dir),
+        )
+    except Exception as exc:  # noqa: BLE001 - surfaced cleanly to the drawer
+        elapsed = time.perf_counter() - started
+        return {
+            "ok": False,
+            "site_id": site_id,
+            "action": action or "",
+            "worker_type": None,
+            "proxy_mode": None,
+            "status": "error",
+            "elapsed_seconds": elapsed,
+            "record_count": 0,
+            "preview": [],
+            "records": [],
+            "artifact_paths": [],
+            "debug_path": None,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+    preview: list[dict[str, Any]] = []
+    for r in report.records[:5]:
+        item = _extract_fields(r.data if isinstance(r.data, dict) else {}, r.entity_key, r.extracted_at.isoformat())
+        item["schema_id"] = r.schema_id
+        preview.append(item)
+
+    paths = [str(p) for p in report.artifact_paths]
+    return {
+        "ok": report.ok,
+        "site_id": report.site_id,
+        "action": report.action,
+        "worker_type": report.worker_type,
+        "proxy_mode": report.proxy_mode,
+        "status": report.status,
+        "elapsed_seconds": report.elapsed_seconds,
+        "record_count": len(report.records),
+        "preview": preview,
+        "records": preview,
+        "artifact_paths": paths,
+        "debug_path": str(report.debug_path) if report.debug_path is not None else None,
+        "error": report.error,
+    }
+
+
+def query_records(
+    data_dir: str | Path,
+    *,
+    site_id: str | None = None,
+    board: str | None = None,
+    q: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    """Read latest hot-store records with optional site/board/keyword filters."""
+    limit = max(1, min(int(limit), 500))
+    root = Path(data_dir)
+    db_path = _find_db(root, "records.db")
+    if db_path is None:
+        return {"records": [], "count": 0, "sites": [], "boards": []}
+
+    conn = _connect_readonly(db_path)
+    try:
+        if not _has_table(conn, "records"):
+            return {"records": [], "count": 0, "sites": [], "boards": []}
+        sites = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT site_id FROM records WHERE site_id IS NOT NULL ORDER BY site_id;"
+            ).fetchall()
+        ]
+        boards = [
+            str(r[0])
+            for r in conn.execute(
+                "SELECT DISTINCT json_extract(data, '$.board') FROM records "
+                "WHERE json_extract(data, '$.board') IS NOT NULL "
+                "AND json_extract(data, '$.board') != '' ORDER BY 1;"
+            ).fetchall()
+        ]
+
+        clauses: list[str] = []
+        params: list[Any] = []
+        if site_id:
+            clauses.append("site_id = ?")
+            params.append(site_id)
+        if board:
+            clauses.append("json_extract(data, '$.board') = ?")
+            params.append(board)
+        if q and q.strip():
+            like = f"%{q.strip()}%"
+            clauses.append(
+                "(entity_key LIKE ? OR COALESCE(json_extract(data, '$.title'), '') LIKE ? "
+                "OR COALESCE(json_extract(data, '$.summary'), '') LIKE ?)"
+            )
+            params.extend([like, like, like])
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        rows = conn.execute(
+            "SELECT site_id, entity_key, data, extracted_at FROM records"
+            f"{where} ORDER BY extracted_at DESC, record_id DESC LIMIT ?;",
+            tuple(params),
+        ).fetchall()
+    finally:
+        conn.close()
+
+    items: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            payload = json.loads(row["data"])
+        except (TypeError, ValueError):
+            payload = {}
+        if not isinstance(payload, dict):
+            payload = {}
+        item = _extract_fields(payload, str(row["entity_key"]), str(row["extracted_at"]))
+        item["site_id"] = str(row["site_id"])
+        items.append(item)
+    return {"records": items, "count": len(items), "sites": sites, "boards": boards}
+
+
+def query_tasks(
+    data_dir: str | Path,
+    *,
+    limit: int = 30,
+    status: str | None = None,
+) -> dict[str, Any]:
+    """Read recent task ledger entries ordered by latest update time."""
+    limit = max(1, min(int(limit), 500))
+    db_path = _find_db(Path(data_dir), "tasks.db")
+    if db_path is None:
+        return {"tasks": [], "count": 0}
+    conn = _connect_readonly(db_path)
+    try:
+        if not _has_table(conn, "tasks"):
+            return {"tasks": [], "count": 0}
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status:
+            clauses.append("status = ?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(limit)
+        rows = conn.execute(
+            "SELECT task_id, site_id, action, worker_type, status, attempt, max_attempts, "
+            f"last_error, created_at, updated_at FROM tasks{where} "
+            "ORDER BY updated_at DESC, created_at DESC LIMIT ?;",
+            tuple(params),
+        ).fetchall()
+    finally:
+        conn.close()
+    tasks = [dict(r) for r in rows]
+    return {"tasks": tasks, "count": len(tasks)}
+
+
+def overview(data_dir: str | Path, sites_dir: str | Path) -> dict[str, Any]:
+    """Aggregate storage layers, 30 GB budget, site health and recent task stats."""
+    data_path = Path(data_dir)
+    stats = collect_storage_stats(data_path)
+    storage = stats.to_dict()
+    layers = storage["layers"]
+
+    task_counts = {s: 0 for s in _TASK_STATUSES}
+    site_health: dict[str, dict[str, Any]] = {}
+    total_tasks = 0
+
+    tasks_db = _find_db(data_path, "tasks.db")
+    if tasks_db is not None:
+        conn = _connect_readonly(tasks_db)
+        try:
+            if _has_table(conn, "tasks"):
+                for status_val, cnt in conn.execute(
+                    "SELECT status, COUNT(*) FROM tasks GROUP BY status;"
+                ).fetchall():
+                    key = str(status_val)
+                    task_counts[key] = task_counts.get(key, 0) + int(cnt)
+                    total_tasks += int(cnt)
+                recent_rows = conn.execute(
+                    "SELECT site_id, status, updated_at FROM tasks "
+                    "ORDER BY updated_at DESC LIMIT 20000;"
+                ).fetchall()
+            else:
+                recent_rows = []
+        finally:
+            conn.close()
+        for r in recent_rows:
+            sid = str(r["site_id"])
+            st = str(r["status"])
+            h = site_health.setdefault(
+                sid,
+                {
+                    "tasks": 0,
+                    "active": 0,
+                    "failed": 0,
+                    "succeeded": 0,
+                    "last_status": st,
+                    "last_updated_at": str(r["updated_at"]),
+                },
+            )
+            h["tasks"] += 1
+            if st in _ACTIVE_TASK_STATUSES:
+                h["active"] += 1
+            if st in _ERROR_TASK_STATUSES:
+                h["failed"] += 1
+            if st == "succeeded":
+                h["succeeded"] += 1
+
+    sites = list_sites(sites_dir)
+    empty_health = {
+        "tasks": 0,
+        "active": 0,
+        "failed": 0,
+        "succeeded": 0,
+        "last_status": None,
+        "last_updated_at": None,
+    }
+    for s in sites:
+        s["health"] = site_health.get(s["site_id"], dict(empty_health))
+
+    hot_bytes = int(layers.get("db", {}).get("byte_size", 0))
+    lake_bytes = int(layers.get("lake", {}).get("byte_size", 0))
+    art_bytes = int(layers.get("artifacts", {}).get("byte_size", 0))
+    media_bytes = int(layers.get("media", {}).get("byte_size", 0))
+    total_bytes = int(storage["total_bytes"])
+    records_tables = layers.get("db", {}).get("tables", {})
+    lake_info = storage.get("lake_info") or {}
+
+    return {
+        "storage": storage,
+        "summary": {
+            "hot_bytes": hot_bytes,
+            "lake_bytes": lake_bytes,
+            "artifacts_bytes": art_bytes,
+            "media_bytes": media_bytes,
+            "total_bytes": total_bytes,
+            "total_text": format_bytes(total_bytes),
+            "hot_text": format_bytes(hot_bytes),
+            "lake_text": format_bytes(lake_bytes),
+            "artifacts_text": format_bytes(art_bytes),
+            "media_text": format_bytes(media_bytes),
+            "records_rows": int(records_tables.get("records", 0)),
+            "artifact_files": int(layers.get("artifacts", {}).get("file_count", 0)),
+            "lake_batches": int(lake_info.get("batch_count", 0)),
+        },
+        "budget": {
+            "limit_bytes": BUDGET_BYTES,
+            "used_bytes": total_bytes,
+            "percent": round(total_bytes / BUDGET_BYTES * 100.0, 2),
+            "over_budget": total_bytes > BUDGET_BYTES,
+            "limit_text": format_bytes(BUDGET_BYTES),
+            "used_text": format_bytes(total_bytes),
+        },
+        "sites": sites,
+        "site_health": site_health,
+        "task_counts": task_counts,
+        "total_tasks": total_tasks,
+        "recent_tasks": query_tasks(data_path, limit=8)["tasks"],
+    }
+
+
+def run_collect_once(data_dir: str | Path, sites_dir: str | Path) -> dict[str, Any]:
+    """Dispatch ``schedule run --once`` then run ``watch -c 4`` (re-entrancy guarded)."""
+    if not _COLLECT_LOCK.acquire(blocking=False):
+        return {
+            "ok": False,
+            "started": False,
+            "running": True,
+            "message": "全站采集正在执行中，请勿重复触发；本次请求未重复启动。",
+        }
+    t0 = time.perf_counter()
+    try:
+        data_path = Path(data_dir)
+        data_path.mkdir(parents=True, exist_ok=True)
+        store = TaskStore(data_path / "tasks.db")
+        try:
+            enqueued = scheduler_tick(store, Path(sites_dir))
+        finally:
+            store.close()
+
+        had_env = "YGG_ARTIFACT_COMPRESS" in os.environ
+        prev_env = os.environ.get("YGG_ARTIFACT_COMPRESS")
+        os.environ.setdefault("YGG_ARTIFACT_COMPRESS", "1")
+        try:
+            pool = run_worker_pool(
+                "watch",
+                data_path,
+                Path(sites_dir),
+                concurrency=4,
+                max_tasks=1000,
+            )
+        finally:
+            if had_env and prev_env is not None:
+                os.environ["YGG_ARTIFACT_COMPRESS"] = prev_env
+            else:
+                os.environ.pop("YGG_ARTIFACT_COMPRESS", None)
+
+        elapsed = time.perf_counter() - t0
+        msg = (
+            f"全站采集完成：新派单 {len(enqueued)} 条，处理 {pool.processed} 条"
+            f"（成功 {pool.succeeded}，失败 {pool.failed}），耗时 {elapsed:.1f}s。"
+        )
+        return {
+            "ok": pool.failed == 0,
+            "started": True,
+            "running": False,
+            "enqueued": len(enqueued),
+            "processed": pool.processed,
+            "succeeded": pool.succeeded,
+            "failed": pool.failed,
+            "elapsed_seconds": elapsed,
+            "message": msg,
+        }
+    except Exception as exc:  # noqa: BLE001 - surfaced as action result banner
+        return {
+            "ok": False,
+            "started": True,
+            "running": False,
+            "message": f"全站采集失败：{type(exc).__name__}: {exc}",
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    finally:
+        _COLLECT_LOCK.release()
+
+
+def run_gc(data_dir: str | Path, *, dry_run: bool = False) -> dict[str, Any]:
+    """Run storage lifecycle GC via ``run_storage_gc`` and return its report."""
+    report = run_storage_gc(data_dir, StoragePolicy(), dry_run=dry_run).to_dict()
+    verb = "预演完成（未删除任何文件）" if dry_run else "空间回收完成"
+    report.update(
+        {
+            "ok": True,
+            "bytes_freed_text": format_bytes(int(report["bytes_freed"])),
+            "artifacts_bytes_freed_text": format_bytes(int(report["artifacts_bytes_freed"])),
+            "message": (
+                f"{verb}：快照清理 {report['files_deleted']} 个，"
+                f"任务/事件清理 {report['rows_deleted']} 行，"
+                f"预计/共释放 {format_bytes(int(report['bytes_freed']))}。"
+            ),
+        }
+    )
+    return report
+
+
+def run_archive(data_dir: str | Path, *, dry_run: bool = False) -> dict[str, Any]:
+    """Run cold-lake Parquet archive via lazy ``run_storage_archive`` (needs ``[lake]``)."""
+    try:
+        from yggdrasil.storage.archiver import run_storage_archive
+
+        report_obj = run_storage_archive(
+            data_dir, StoragePolicy(), dry_run=dry_run
+        )
+        report = report_obj.to_dict()
+    except Exception as exc:  # noqa: BLE001 - includes missing pyarrow [lake] hint
+        raw = f"{type(exc).__name__}: {exc}"
+        if "pyarrow" in raw.lower() or "[lake]" in raw.lower():
+            msg = (
+                "冷湖归档依赖 [lake] 可选组（pyarrow / zstandard），当前环境未安装。"
+                '请先执行：python -m pip install -e ".[lake]"。原始提示：' + raw
+            )
+        else:
+            msg = f"冷湖归档失败：{raw}"
+        return {"ok": False, "dry_run": dry_run, "error": raw, "message": msg}
+
+    verb = "冷湖归档预演完成（未写入/删除数据）" if dry_run else "冷湖归档完成"
+    return {
+        **report,
+        "ok": True,
+        "parquet_bytes_text": format_bytes(int(report.get("parquet_bytes_written", 0))),
+        "message": (
+            f"{verb}：写入批次 {report.get('batches_written', 0)} 个，"
+            f"归档 {report.get('rows_archived', 0)} 行，"
+            f"清理热库行 {report.get('hot_rows_deleted', 0)} 行，"
+            f"实体名片更新 {report.get('entity_files_updated', 0)} 个。"
+        ),
+    }

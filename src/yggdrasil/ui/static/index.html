@@ -1,0 +1,904 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Yggdrasil · 个人数据台</title>
+  <style>
+    :root {
+      --paper: #F6F3EC;
+      --card: #FCFBF7;
+      --card-alt: #F9F6EF;
+      --line: #E4DDD0;
+      --line-soft: #EFEADF;
+      --ink: #2B2926;
+      --muted: #6F685D;
+      --faint: #978F82;
+      --teal: #3E6B61;
+      --teal-deep: #2F564D;
+      --teal-soft: #E4EFE9;
+      --amber: #8F621B;
+      --amber-soft: #F7EBD3;
+      --brick: #A33B29;
+      --brick-soft: #FAE8E2;
+      --brick-line: #EAC2B7;
+      --shadow: 0 1px 2px rgba(74, 62, 40, .04), 0 6px 22px rgba(74, 62, 40, .045);
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background-color: var(--paper);
+      background-image: radial-gradient(rgba(120, 104, 74, .055) 1px, transparent 1px);
+      background-size: 22px 22px;
+      color: var(--ink);
+      font-family: "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.6;
+      -webkit-font-smoothing: antialiased;
+    }
+    a { color: var(--teal-deep); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    button, select, input { font: inherit; color: inherit; }
+    code, .mono {
+      font-family: Consolas, "SFMono-Regular", "Cascadia Mono", monospace;
+      font-size: 12px;
+    }
+
+    .wrap { max-width: 1280px; margin: 0 auto; padding: 28px 24px 64px; }
+
+    /* Header & actions */
+    .hero {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 18px; margin-bottom: 18px;
+    }
+    .eyebrow {
+      display: inline-flex; align-items: center; gap: 8px;
+      font-size: 12px; letter-spacing: .12em; color: var(--teal);
+      text-transform: uppercase; font-weight: 600;
+    }
+    .eyebrow::before {
+      content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--teal);
+      box-shadow: 0 0 0 4px var(--teal-soft);
+    }
+    h1 {
+      margin: 4px 0 4px; font-size: 30px; font-weight: 700; letter-spacing: .01em;
+      font-family: Georgia, "Songti SC", "STSong", "SimSun", serif;
+    }
+    .subtitle { color: var(--muted); margin: 0; font-size: 13px; }
+    .hero-meta { display: flex; align-items: center; gap: 12px; color: var(--muted); font-size: 12px; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+      border: 1px solid var(--line); background: var(--card); color: var(--ink);
+      border-radius: 10px; padding: 9px 16px; cursor: pointer; font-weight: 600;
+      transition: background .15s ease, border-color .15s ease, transform .05s ease;
+      white-space: nowrap;
+    }
+    .btn:hover:not(:disabled) { background: #F2EDE3; border-color: #D5CBB9; }
+    .btn:active:not(:disabled) { transform: translateY(1px); }
+    .btn:disabled { opacity: .58; cursor: not-allowed; }
+    .btn-primary { background: var(--teal); border-color: var(--teal); color: #FCFBF7; }
+    .btn-primary:hover:not(:disabled) { background: var(--teal-deep); border-color: var(--teal-deep); }
+    .btn-lg { padding: 12px 22px; font-size: 15px; border-radius: 12px; }
+    .btn-sm { padding: 6px 12px; font-size: 12px; border-radius: 8px; }
+    .btn-ghost { background: transparent; }
+
+    .spin {
+      width: 14px; height: 14px; border-radius: 50%;
+      border: 2px solid currentColor; border-right-color: transparent;
+      display: inline-block; animation: spin .8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    .action-bar {
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      box-shadow: var(--shadow); padding: 20px 22px; margin-bottom: 18px;
+    }
+    .action-bar-top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; }
+    .action-btns { display: flex; flex-wrap: wrap; gap: 12px; }
+    .action-note { color: var(--muted); font-size: 12px; margin-top: 12px; }
+
+    .notices { display: flex; flex-direction: column; gap: 10px; margin-bottom: 16px; }
+    .notice {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 14px;
+      padding: 12px 16px; border-radius: 11px; border: 1px solid var(--line);
+      background: var(--card); box-shadow: var(--shadow); font-size: 13px;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .notice.ok { background: #F0F7F3; border-color: #C7DDD2; color: var(--teal-deep); }
+    .notice.warn { background: #FBF3E1; border-color: #EAD3A4; color: var(--amber); }
+    .notice.err { background: var(--brick-soft); border-color: var(--brick-line); color: var(--brick); }
+    .notice-close { background: none; border: none; cursor: pointer; color: inherit; font-size: 16px; line-height: 1; padding: 2px 4px; }
+
+    /* Stat cards */
+    .stats-grid {
+      display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin-bottom: 26px;
+    }
+    .stat-card {
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      padding: 16px 18px; box-shadow: var(--shadow);
+    }
+    .stat-label { color: var(--muted); font-size: 12px; display: flex; justify-content: space-between; align-items: center; }
+    .stat-value { font-size: 25px; font-weight: 700; margin: 6px 0 4px; font-family: Georgia, "Songti SC", serif; }
+    .stat-sub { color: var(--faint); font-size: 12px; }
+    .progress { height: 8px; background: var(--line-soft); border-radius: 999px; overflow: hidden; margin: 10px 0 6px; }
+    .progress-fill { height: 100%; background: var(--teal); border-radius: 999px; transition: width .3s ease; }
+    .progress-fill.warn { background: #C08A2D; }
+    .progress-fill.err { background: var(--brick); }
+
+    /* Sections */
+    .section { margin-bottom: 28px; }
+    .section-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 12px; }
+    h2 { margin: 0; font-size: 19px; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    h2 .idx {
+      font-family: Georgia, serif; font-size: 12px; font-weight: 700; color: var(--teal);
+      background: var(--teal-soft); border-radius: 6px; padding: 2px 7px; letter-spacing: .05em;
+    }
+    .section-hint { color: var(--muted); font-size: 12px; }
+
+    .card {
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      box-shadow: var(--shadow); overflow: hidden;
+    }
+    .card-pad { padding: 16px 18px; }
+
+    .filters {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
+      padding: 14px 16px; border-bottom: 1px solid var(--line); background: var(--card-alt);
+    }
+    select, input[type="search"], input[type="text"] {
+      background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+      padding: 7px 11px; font-size: 13px; outline: none; min-height: 36px;
+    }
+    select:focus, input:focus { border-color: var(--teal); box-shadow: 0 0 0 3px rgba(62, 107, 97, .12); }
+    input[type="search"] { min-width: 240px; flex: 1; max-width: 420px; }
+
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; text-align: left; }
+    th {
+      font-size: 12px; font-weight: 600; color: var(--muted); letter-spacing: .03em;
+      padding: 11px 14px; border-bottom: 1px solid var(--line); background: var(--card-alt);
+      white-space: nowrap;
+    }
+    td { padding: 12px 14px; border-bottom: 1px solid var(--line-soft); vertical-align: top; }
+    tr:last-child td { border-bottom: none; }
+    tbody tr:hover td { background: #F8F5EE; }
+    tr.row-error td { background: #FDF1ED; }
+    tr.row-error:hover td { background: #FAE9E3; }
+    tr.row-error td:first-child { box-shadow: inset 3px 0 0 var(--brick); }
+    .empty { text-align: center; color: var(--faint); padding: 30px 16px !important; }
+
+    /* Badges & chips */
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px;
+      border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap;
+      border: 1px solid transparent;
+    }
+    .badge-teal { background: var(--teal-soft); color: var(--teal-deep); border-color: #CBE0D5; }
+    .badge-amber { background: var(--amber-soft); color: var(--amber); border-color: #EED8AA; }
+    .badge-red { background: var(--brick-soft); color: var(--brick); border-color: var(--brick-line); }
+    .badge-neutral { background: #F0ECE3; color: var(--muted); border-color: var(--line); }
+    .tag {
+      display: inline-block; padding: 1px 8px; margin: 2px 4px 2px 0; border-radius: 6px;
+      background: #F1EDE4; color: var(--muted); font-size: 11px; border: 1px solid var(--line-soft);
+    }
+    .rank-pill {
+      display: inline-block; min-width: 28px; text-align: center; font-weight: 700;
+      font-family: Georgia, serif; padding: 1px 7px; border-radius: 7px;
+      background: #F0ECE2; color: var(--ink);
+    }
+    .rank-top { background: var(--teal-soft); color: var(--teal-deep); }
+    .err-text { color: var(--brick); font-size: 12px; word-break: break-word; max-width: 460px; }
+    .clamp { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .muted { color: var(--muted); font-size: 12px; }
+
+    /* Drawer */
+    .drawer-backdrop {
+      position: fixed; inset: 0; background: rgba(43, 41, 38, .24); z-index: 40;
+      opacity: 0; pointer-events: none; transition: opacity .2s ease;
+    }
+    .drawer-backdrop.open { opacity: 1; pointer-events: auto; }
+    .drawer {
+      position: fixed; top: 0; right: 0; bottom: 0; width: min(620px, 95vw); z-index: 50;
+      background: var(--paper); border-left: 1px solid var(--line); box-shadow: -12px 0 36px rgba(43,41,38,.12);
+      transform: translateX(102%); transition: transform .22s ease; display: flex; flex-direction: column;
+    }
+    .drawer.open { transform: translateX(0); }
+    .drawer-head {
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+      padding: 20px 22px; border-bottom: 1px solid var(--line); background: var(--card);
+    }
+    .drawer-body { padding: 20px 22px; overflow-y: auto; flex: 1; }
+    .kv-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 14px 0 18px; }
+    .kv { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; }
+    .kv-k { color: var(--muted); font-size: 11px; }
+    .kv-v { font-weight: 700; font-size: 15px; margin-top: 2px; word-break: break-all; }
+    .error-box {
+      background: var(--brick-soft); border: 1px solid var(--brick-line); color: var(--brick);
+      border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; font-size: 13px; word-break: break-word;
+    }
+    .path-item {
+      background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+      padding: 8px 10px; margin-bottom: 6px; word-break: break-all;
+    }
+    .loading-block { text-align: center; padding: 60px 20px; color: var(--muted); }
+    .loading-block .spin { width: 26px; height: 26px; color: var(--teal); margin-bottom: 12px; }
+
+    /* Plain-language maintenance explainers & help modal */
+    .explainer-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px;
+      margin-top: 14px; padding-top: 14px; border-top: 1px dashed var(--line);
+    }
+    .explainer-item { background: var(--card-alt); border: 1px solid var(--line-soft); border-radius: 10px; padding: 10px 12px; font-size: 12px; color: var(--muted); line-height: 1.6; }
+    .explainer-item strong { display: block; color: var(--ink); font-size: 13px; margin-bottom: 2px; }
+
+    .help-backdrop {
+      position: fixed; inset: 0; background: rgba(43, 41, 38, .24); z-index: 60;
+      display: none; align-items: center; justify-content: center; padding: 20px;
+    }
+    .help-backdrop.open { display: flex; }
+    .help-card {
+      width: min(700px, 96vw); max-height: 88vh; overflow-y: auto;
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      box-shadow: 0 16px 48px rgba(43,41,38,.16); padding: 22px 26px;
+    }
+    .help-card h3 { margin: 16px 0 6px; font-size: 15px; color: var(--teal-deep); }
+    .help-card p, .help-card li { font-size: 13px; color: var(--ink); line-height: 1.75; }
+    .help-card ul { margin: 6px 0; padding-left: 20px; }
+    .help-tip { background: var(--teal-soft); color: var(--teal-deep); border-radius: 10px; padding: 10px 14px; font-size: 13px; margin-top: 14px; }
+
+    @media (max-width: 860px) {
+      .explainer-grid { grid-template-columns: 1fr; }
+    }
+
+    @media (max-width: 980px) {
+      .stats-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    }
+    @media (max-width: 560px) {
+      .stats-grid { grid-template-columns: 1fr; }
+      .wrap { padding: 18px 14px 48px; }
+      h1 { font-size: 25px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hero">
+      <div>
+        <div class="eyebrow">Yggdrasil · 本地数据工作台</div>
+        <h1>Yggdrasil · 个人数据台</h1>
+        <p class="subtitle">多平台数据自动采集与本地归档控制台</p>
+      </div>
+      <div class="hero-meta">
+        <span id="last-refresh">尚未刷新</span>
+        <button class="btn btn-sm" id="btn-help" type="button">? 使用说明</button>
+        <button class="btn btn-sm" id="btn-refresh" type="button">↻ 刷新状态</button>
+      </div>
+    </header>
+
+    <div class="notices" id="notices"></div>
+
+    <section class="action-bar" aria-label="一键维护">
+      <div class="action-bar-top">
+        <div>
+          <strong style="font-size:15px;">日常维护</strong>
+          <div class="muted">拉新数据、清理缓存、归档老记录，都在这里一键完成</div>
+        </div>
+        <div class="action-btns">
+          <button class="btn btn-primary btn-lg" id="btn-collect" type="button" title="拉取所有到期站点的最新数据，已抓过的自动跳过">立即采集全部站点</button>
+          <button class="btn btn-lg" id="btn-gc" type="button" title="仅清理 14 天前的临时网页快照与旧任务日志，绝不删除你的榜单数据">清理过期缓存</button>
+          <button class="btn btn-lg" id="btn-archive" type="button" title="将 90 天前的旧记录压缩转存进冷库 Parquet">归档历史数据</button>
+        </div>
+      </div>
+      <div class="explainer-grid">
+        <div class="explainer-item"><strong>立即采集全部站点</strong>拉取所有到期站点的最新数据，已抓过的自动跳过；正在采集时重复点击也不会重复跑。</div>
+        <div class="explainer-item"><strong>清理过期缓存</strong>仅清理 14 天前的临时网页快照与旧任务日志，绝不删除你的榜单数据。</div>
+        <div class="explainer-item"><strong>归档历史数据</strong>将 90 天前的旧记录压缩转存进冷库 Parquet，给热库减负，历史数据本身不丢失。</div>
+      </div>
+      <div class="action-note">
+        <label style="cursor:pointer; user-select:none; margin-right:10px; font-weight:600; color:var(--teal-deep);"><input type="checkbox" id="chk-dry-run" checked style="vertical-align:-2px;" /> 先看效果（只预览，不真的删除或改动）</label>
+        <span class="muted">（作用于清理与归档；默认勾选，想真正执行时取消勾选即可）</span>
+      </div>
+      <div class="action-note" id="action-status" style="margin-top:6px;">默认开启「先看效果」：清理和归档只会告诉你结果预览，不会动任何数据。</div>
+    </section>
+
+    <section class="stats-grid" id="stats-grid" aria-label="存储体积">
+      <div class="stat-card"><div class="stat-label">热库 SQLite</div><div class="stat-value">—</div><div class="stat-sub">加载中…</div></div>
+      <div class="stat-card"><div class="stat-label">冷湖 Parquet</div><div class="stat-value">—</div><div class="stat-sub">加载中…</div></div>
+      <div class="stat-card"><div class="stat-label">原始快照</div><div class="stat-value">—</div><div class="stat-sub">加载中…</div></div>
+      <div class="stat-card"><div class="stat-label">30 GB 空间预算</div><div class="stat-value">—</div><div class="stat-sub">加载中…</div></div>
+    </section>
+
+    <section class="section" aria-labelledby="sites-title">
+      <div class="section-head">
+        <h2 id="sites-title"><span class="idx">01</span> 站点列表与一键体检</h2>
+        <span class="section-hint">体检在临时隔离库中运行，不污染正式任务队列与热库</span>
+      </div>
+      <div class="card table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>站点</th>
+              <th>模式</th>
+              <th>网络策略</th>
+              <th>限速 / 分钟</th>
+              <th>近期健康</th>
+              <th>选择动作</th>
+              <th>操作</th>
+            </tr>
+          </thead>
+          <tbody id="sites-tbody">
+            <tr><td colspan="7" class="empty">正在加载站点清单…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="records-title">
+      <div class="section-head">
+        <h2 id="records-title"><span class="idx">02</span> 最新榜单浏览器</h2>
+        <span class="section-hint" id="records-count">只读查询 records.db</span>
+      </div>
+      <div class="card">
+        <div class="filters">
+          <label class="muted" for="filter-site">站点</label>
+          <select id="filter-site"><option value="">全部站点</option></select>
+          <label class="muted" for="filter-board">榜单</label>
+          <select id="filter-board"><option value="">全部榜单</option></select>
+          <input type="search" id="filter-q" placeholder="输入标题 / 实体键 / 摘要关键词即时搜索…" />
+          <select id="filter-limit" title="返回条数">
+            <option value="30">30 条</option>
+            <option value="50" selected>50 条</option>
+            <option value="100">100 条</option>
+            <option value="200">200 条</option>
+          </select>
+          <button class="btn btn-sm" id="btn-records-reset" type="button">重置筛选</button>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>排名</th>
+                <th>标题 / 直达原网页</th>
+                <th>指标</th>
+                <th>摘要</th>
+                <th>标签</th>
+                <th>来源站点</th>
+              </tr>
+            </thead>
+            <tbody id="records-tbody">
+              <tr><td colspan="6" class="empty">正在加载热库记录…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="tasks-title">
+      <div class="section-head">
+        <h2 id="tasks-title"><span class="idx">03</span> 最近任务与报错</h2>
+        <span class="section-hint">「重试中」与「彻底失败」的任务已用暖红标出，报错原因一目了然</span>
+      </div>
+      <div class="card">
+        <div class="filters">
+          <label class="muted" for="filter-task-status">状态筛选</label>
+          <select id="filter-task-status">
+            <option value="">全部状态</option>
+            <option value="__errors">只看异常（重试中 / 彻底失败）</option>
+            <option value="pending">排队中</option>
+            <option value="leased">执行中</option>
+            <option value="succeeded">已完成</option>
+            <option value="retry_wait">重试中</option>
+            <option value="dead_letter">彻底失败</option>
+          </select>
+          <span class="muted" id="tasks-count"></span>
+        </div>
+        <div class="table-scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>站点 / 动作</th>
+                <th>Worker</th>
+                <th>状态</th>
+                <th>更新时间</th>
+                <th>报错原因 / 详情</th>
+              </tr>
+            </thead>
+            <tbody id="tasks-tbody">
+              <tr><td colspan="5" class="empty">正在加载任务台账…</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- Site test result drawer -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="drawer" id="test-drawer" aria-label="站点体检结果">
+    <div class="drawer-head">
+      <div>
+        <div class="eyebrow">On-demand Health Check</div>
+        <h2 id="drawer-title" style="margin-top:4px;">站点体检</h2>
+        <div class="muted" id="drawer-sub"></div>
+      </div>
+      <button class="btn btn-sm" id="drawer-close" type="button" aria-label="关闭">✕ 关闭</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- Plain-language help modal -->
+  <div class="help-backdrop" id="help-backdrop" role="dialog" aria-modal="true" aria-labelledby="help-title">
+    <div class="help-card">
+      <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">
+        <div>
+          <div class="eyebrow">Quick Guide</div>
+          <h2 id="help-title" style="margin-top:4px;">使用说明 · 三分钟看懂这个数据台</h2>
+        </div>
+        <button class="btn btn-sm" id="help-close" type="button">✕ 知道了</button>
+      </div>
+
+      <h3>1. 三个维护按钮分别做什么？为什么「清理过期缓存」很安全？</h3>
+      <ul>
+        <li><strong>立即采集全部站点</strong>：自动检查哪些站点到了该抓的时间，去拉最新数据；刚抓过的会自动跳过。正在采集时点它也不会重复起一批。</li>
+        <li><strong>清理过期缓存</strong>：只清理 <strong>14 天前的临时网页快照</strong>（抓下来备查的网页原文文件）和<strong>过期的旧任务日志</strong>，<strong>绝不删除你的榜单数据</strong>，所以很安全。</li>
+        <li><strong>归档历史数据</strong>：把 <strong>90 天前</strong>、平时很少再翻的旧记录压缩转存进冷库 Parquet，给日常使用的数据库瘦身；数据没有丢，只是换了个更省地方的仓库。</li>
+      </ul>
+      <div class="help-tip">防误触小设计：默认勾选了「先看效果（只预览，不真的删除或改动）」。在勾选状态下点清理或归档，只会告诉你大概会处理多少、释放多少空间；看完觉得满意，取消勾选再点一次才真正执行。</div>
+
+      <h3>2. 顶部「热库 / 冷湖 / 原始快照」三张卡片分别存什么？</h3>
+      <ul>
+        <li><strong>热库</strong>：最近正在用的榜单数据、正在排队的任务和近期运行记录，读写最快，是日常浏览的主战场。</li>
+        <li><strong>冷湖</strong>：超过保留期后压缩归档起来的历史记录仓库（Parquet 文件），体积更省，专门存放老数据。</li>
+        <li><strong>原始快照</strong>：每次抓取时原封不动存下来的网页 HTML / JSON 原文文件。解析后的榜单有问题时，可以用它对照原网页。</li>
+      </ul>
+      <p class="muted">旁边第 4 张「30 GB 空间预算」卡片展示本地所有数据目录一共占了多大、离预算上限还有多远。</p>
+
+      <h3>3. 站点列表里的「体检」按钮是干什么的？报错怎么排查？</h3>
+      <ul>
+        <li><strong>体检 = 隔离试抓一次</strong>：临时选一个站点和动作当场试抓，用独立的临时数据库记账，<strong>不进正式任务队列，也不污染正式榜单数据</strong>，可以随时放心点。</li>
+        <li><strong>报错怎么看</strong>：体检弹出的抽屉里会直接列出耗时、抓回多少条、前 5 条结果预览。失败时会显示红底「错误详情」（如超时、403/404 等）。</li>
+        <li><strong>看原始快照排查</strong>：抽屉底部「原始快照路径」给出了这次试抓保存下来的网页原文位置。在文件管理器里找到它、用浏览器打开，就能看到网站当时实际返回的页面——是不是跳了登录页、弹了验证码，或者网页结构改版了，一目了然。</li>
+      </ul>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      "use strict";
+      const $ = (id) => document.getElementById(id);
+      const state = {
+        sites: [],
+        recordsTimer: null,
+        taskStatus: "",
+        busy: { collect: false, gc: false, archive: false },
+      };
+
+      function esc(v) {
+        return String(v == null ? "" : v)
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#39;");
+      }
+      function safeUrl(u) {
+        if (!u || typeof u !== "string") return null;
+        return /^https?:\/\//i.test(u.trim()) ? u.trim() : null;
+      }
+      function fmtTime(s) {
+        if (!s) return "—";
+        const d = new Date(s);
+        if (Number.isNaN(d.getTime())) return String(s);
+        const p = (n) => String(n).padStart(2, "0");
+        return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+      }
+
+      function notify(kind, text, timeoutMs) {
+        const box = $("notices");
+        const el = document.createElement("div");
+        el.className = "notice " + kind;
+        const span = document.createElement("div");
+        span.textContent = text;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "notice-close";
+        btn.textContent = "✕";
+        btn.setAttribute("aria-label", "关闭通知");
+        btn.onclick = () => el.remove();
+        el.appendChild(span);
+        el.appendChild(btn);
+        box.prepend(el);
+        while (box.children.length > 4) box.lastElementChild.remove();
+        const ttl = timeoutMs || (kind === "err" ? 20000 : 10000);
+        setTimeout(() => { if (el.isConnected) el.remove(); }, ttl);
+      }
+
+      async function fetchJson(url, options) {
+        const resp = await fetch(url, options);
+        let body = null;
+        try { body = await resp.json(); } catch (_e) { body = null; }
+        if (!resp.ok) {
+          const detail = body && (body.message || body.error || body.detail);
+          throw new Error(detail || `HTTP ${resp.status}`);
+        }
+        return body;
+      }
+      function postJson(url, payload) {
+        const opts = { method: "POST", headers: { "Content-Type": "application/json" } };
+        if (payload !== undefined) opts.body = JSON.stringify(payload);
+        return fetchJson(url, opts);
+      }
+
+      function setActionNote(text) { $("action-status").textContent = text; }
+
+      async function refreshAll() {
+        $("btn-refresh").disabled = true;
+        try {
+          await Promise.all([loadOverview(), loadRecords(), loadTasks()]);
+          $("last-refresh").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
+        } catch (err) {
+          notify("err", "刷新失败：" + err.message);
+        } finally {
+          $("btn-refresh").disabled = false;
+        }
+      }
+
+      async function loadOverview() {
+        const data = await fetchJson("/api/overview");
+        const s = data.summary || {};
+        const b = data.budget || {};
+        const pct = Math.max(0, Math.min(100, Number(b.percent || 0)));
+        const barCls = pct > 90 ? "err" : (pct > 75 ? "warn" : "");
+        $("stats-grid").innerHTML = `
+          <div class="stat-card">
+            <div class="stat-label"><span>热库</span><span class="badge badge-teal">日常使用</span></div>
+            <div class="stat-value">${esc(s.hot_text || "0 B")}</div>
+            <div class="stat-sub">近期榜单与任务数据 · 榜单约 ${esc(s.records_rows ?? 0)} 条</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label"><span>冷湖</span><span class="badge badge-neutral">历史归档</span></div>
+            <div class="stat-value">${esc(s.lake_text || "0 B")}</div>
+            <div class="stat-sub">已压缩转存的 90 天前旧记录 · ${esc(s.lake_batches ?? 0)} 个归档批次</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label"><span>原始快照</span><span class="badge badge-neutral">网页原文</span></div>
+            <div class="stat-value">${esc(s.artifacts_text || "0 B")}</div>
+            <div class="stat-sub">抓取的网页原文备份共 ${esc(s.artifact_files ?? 0)} 份 · 媒体文件 ${esc(s.media_text || "0 B")}</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label"><span>30 GB 空间预算</span><span class="badge ${b.over_budget ? "badge-red" : "badge-teal"}">已用 ${pct}%</span></div>
+            <div class="stat-value">${esc(s.total_text || "0 B")} <span class="muted" style="font-size:13px;font-weight:400;">/ ${esc(b.limit_text || "30 GiB")}</span></div>
+            <div class="progress"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
+          </div>`;
+
+        // Merge overview health into site cards if sites list already loaded; also refresh health cells.
+        const healthBySite = {};
+        for (const item of (data.sites || [])) healthBySite[item.site_id] = item.health;
+        if (!state.sites.length) state.sites = data.sites || [];
+        renderSites(healthBySite);
+
+        const counts = data.task_counts || {};
+        const errN = (counts.retry_wait || 0) + (counts.dead_letter || 0);
+        setActionNote(
+          `当前任务概况：排队中 ${counts.pending || 0} · 执行中 ${counts.leased || 0} · 重试中 ${counts.retry_wait || 0} · ` +
+          `彻底失败 ${counts.dead_letter || 0}（需关注 ${errN} 个）· 已完成 ${counts.succeeded || 0}`
+        );
+      }
+
+      function proxyBadge(mode) {
+        return mode === "direct"
+          ? '<span class="badge badge-teal">国内直连</span>'
+          : '<span class="badge badge-amber">走代理</span>';
+      }
+
+      function statusBadge(st) {
+        if (st === "succeeded") return '<span class="badge badge-teal" title="succeeded">已完成</span>';
+        if (st === "dead_letter" || st === "failed") return '<span class="badge badge-red" title="dead_letter">彻底失败</span>';
+        if (st === "retry_wait") return '<span class="badge badge-red" title="retry_wait">重试中</span>';
+        if (st === "pending") return '<span class="badge badge-amber" title="pending">排队中</span>';
+        if (st === "leased") return '<span class="badge badge-amber" title="leased">执行中</span>';
+        if (st === "cancelled") return '<span class="badge badge-neutral" title="cancelled">已取消</span>';
+        return '<span class="badge badge-neutral">' + esc(st || "未运行") + "</span>";
+      }
+
+      function renderSites(healthBySite) {
+        const tbody = $("sites-tbody");
+        if (!state.sites.length) {
+          tbody.innerHTML = '<tr><td colspan="7" class="empty">未发现合法站点插件</td></tr>';
+          return;
+        }
+        tbody.innerHTML = state.sites.map((s) => {
+          const h = (healthBySite && healthBySite[s.site_id]) || s.health || {};
+          const opts = (s.actions || []).map((a) =>
+            `<option value="${esc(a)}" ${a === s.default_action ? "selected" : ""}>${esc(a)}</option>`
+          ).join("");
+          const healthHtml = h.tasks
+            ? `${statusBadge(h.last_status)} <span class="muted">异常 ${esc(h.failed || 0)} · ${fmtTime(h.last_updated_at)}</span>`
+            : '<span class="muted">暂无近期任务</span>';
+          return `<tr>
+            <td><strong>${esc(s.site_id)}</strong><div class="muted">${esc(s.name || "")}</div></td>
+            <td><span class="badge badge-neutral">${esc(s.mode)}</span></td>
+            <td>${proxyBadge(s.proxy_mode)}</td>
+            <td class="mono">${esc(s.requests_per_minute)} rpm</td>
+            <td>${healthHtml}</td>
+            <td><select id="act-${esc(s.site_id)}" data-site="${esc(s.site_id)}" class="action-select">${opts}</select></td>
+            <td><button class="btn btn-sm btn-primary btn-test" type="button" data-site="${esc(s.site_id)}">体检</button></td>
+          </tr>`;
+        }).join("");
+
+        tbody.querySelectorAll(".btn-test").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const sid = btn.getAttribute("data-site");
+            const sel = $("act-" + CSS.escape(sid));
+            runSiteTest(sid, sel ? sel.value : null);
+          });
+        });
+      }
+
+      async function ensureSitesLoaded() {
+        if (state.sites.length) return state.sites;
+        const list = await fetchJson("/api/sites");
+        state.sites = Array.isArray(list) ? list : [];
+        return state.sites;
+      }
+
+      async function runSiteTest(siteId, action) {
+        openDrawer(siteId, action, '<div class="loading-block"><div class="spin"></div><div>正在按真实插件配置执行隔离体检，请稍候…</div></div>');
+        try {
+          const body = action ? { action } : {};
+          const res = await postJson(`/api/sites/${encodeURIComponent(siteId)}/test`, body);
+          renderTestResult(res);
+        } catch (err) {
+          $("drawer-body").innerHTML = `<div class="error-box">体检请求异常：${esc(err.message)}</div>`;
+        }
+      }
+
+      function openDrawer(siteId, action, html) {
+        $("drawer-title").textContent = `站点体检 · ${siteId}`;
+        $("drawer-sub").textContent = action ? `动作：${action}` : "使用默认动作";
+        $("drawer-body").innerHTML = html;
+        $("drawer-backdrop").classList.add("open");
+        $("test-drawer").classList.add("open");
+      }
+      function closeDrawer() {
+        $("drawer-backdrop").classList.remove("open");
+        $("test-drawer").classList.remove("open");
+      }
+
+      function renderTestResult(r) {
+        $("drawer-sub").textContent = `动作：${r.action || "—"} · worker：${r.worker_type || "—"}`;
+        const previewRows = (r.preview || []).map((p, idx) => {
+          const rank = p.rank != null ? p.rank : idx + 1;
+          const link = safeUrl(p.url);
+          const title = link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(p.title || p.entity_key)}</a>` : esc(p.title || p.entity_key);
+          const metric = p.metric_value != null ? `${esc(p.metric_name || "")} ${esc(p.metric_value)}` : "—";
+          return `<tr>
+            <td><span class="rank-pill ${rank <= 3 ? "rank-top" : ""}">${esc(rank)}</span></td>
+            <td>${title}<div class="muted mono">${esc(p.entity_key)}</div></td>
+            <td class="mono">${metric}</td>
+          </tr>`;
+        }).join("");
+
+        const pathsHtml = (r.artifact_paths && r.artifact_paths.length)
+          ? `<div style="margin-top:18px;"><strong style="font-size:13px;">原始快照路径（${r.artifact_paths.length}）</strong>` +
+            r.artifact_paths.map((p) => `<div class="path-item mono">${esc(p)}</div>`).join("") + "</div>"
+          : '<div class="muted" style="margin-top:16px;">本次未生成新的原始快照。</div>';
+
+        const summaryHtml = `
+          <div class="kv-grid">
+            <div class="kv"><div class="kv-k">状态</div><div class="kv-v">${r.ok ? "体检通过" : "体检失败"}</div></div>
+            <div class="kv"><div class="kv-k">耗时</div><div class="kv-v">${Number(r.elapsed_seconds || 0).toFixed(2)}s</div></div>
+            <div class="kv"><div class="kv-k">抓回记录总数</div><div class="kv-v">${esc(r.record_count ?? 0)}</div></div>
+            <div class="kv"><div class="kv-k">内部任务状态</div><div class="kv-v mono">${esc(r.status)}</div></div>
+            <div class="kv"><div class="kv-k">代理策略</div><div class="kv-v">${r.proxy_mode === "direct" ? "国内直连" : "走代理"}</div></div>
+            <div class="kv"><div class="kv-k">预览条数</div><div class="kv-v">前 ${esc((r.preview || []).length)} 条</div></div>
+          </div>`;
+
+        const errHtml = r.error ? `<div class="error-box"><strong>错误详情</strong><div class="mono" style="margin-top:4px;">${esc(r.error)}</div></div>` : "";
+        const previewHtml = previewRows
+          ? `<div class="card table-scroll"><table><thead><tr><th>排名</th><th>标题 / 实体键</th><th>指标</th></tr></thead><tbody>${previewRows}</tbody></table></div>`
+          : (!r.ok ? "" : '<div class="card card-pad muted">本次体检成功但未解析出记录。</div>');
+
+        $("drawer-body").innerHTML =
+          `<div style="margin-bottom:6px;">${r.ok ? '<span class="badge badge-teal">状态正常</span>' : '<span class="badge badge-red">需要关注</span>'}</div>` +
+          summaryHtml + errHtml + previewHtml + pathsHtml + debugLine(r.debug_path);
+      }
+      function debugLine(p) {
+        return p ? `<div class="muted" style="margin-top:12px;">调试报告：<code>${esc(p)}</code></div>` : "";
+      }
+
+      function mergeOptions(selectEl, values, labelFn) {
+        const current = selectEl.value;
+        const seen = new Set(values.map(String));
+        if (current && !seen.has(current)) values = [current, ...values];
+        selectEl.innerHTML = `<option value="">${esc(selectEl.dataset.placeholder || "全部")}</option>` +
+          values.map((v) => `<option value="${esc(v)}" ${String(v) === current ? "selected" : ""}>${esc(labelFn ? labelFn(v) : v)}</option>`).join("");
+        selectEl.value = current && values.map(String).includes(current) ? current : "";
+      }
+
+      async function loadRecords() {
+        const params = new URLSearchParams();
+        const sid = $("filter-site").value;
+        const board = $("filter-board").value;
+        const q = $("filter-q").value.trim();
+        const limit = $("filter-limit").value;
+        if (sid) params.set("site_id", sid);
+        if (board) params.set("board", board);
+        if (q) params.set("q", q);
+        params.set("limit", limit);
+        const data = await fetchJson("/api/records?" + params.toString());
+
+        mergeOptions($("filter-site"), data.sites || []);
+        mergeOptions($("filter-board"), data.boards || []);
+        $("records-count").textContent = `本次显示 ${data.count || 0} 条 · 只读浏览，不会改动任何数据`;
+
+        const rows = (data.records || []).map((r) => {
+          const rankVal = r.rank != null ? r.rank : null;
+          const rankHtml = rankVal != null
+            ? `<span class="rank-pill ${Number(rankVal) <= 3 ? "rank-top" : ""}">${esc(rankVal)}</span>`
+            : '<span class="muted">—</span>';
+          const link = safeUrl(r.url);
+          const titleText = r.title || r.entity_key || "（无标题）";
+          const titleHtml = link
+            ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(titleText)} ↗</a>`
+            : `<span>${esc(titleText)}</span>`;
+          const metric = r.metric_value != null
+            ? `${r.metric_name ? `<span class="muted">${esc(r.metric_name)}</span> ` : ""}<strong>${esc(r.metric_value)}</strong>`
+            : '<span class="muted">—</span>';
+          const tags = (r.tags || []).slice(0, 4).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+          const summary = r.summary ? `<div class="clamp" title="${esc(r.summary)}">${esc(r.summary)}</div>` : '<span class="muted">—</span>';
+          return `<tr>
+            <td>${rankHtml}</td>
+            <td>${titleHtml}<div class="muted mono">${esc(r.board || r.entity_key)}</div></td>
+            <td class="mono">${metric}</td>
+            <td>${summary}</td>
+            <td>${tags || '<span class="muted">—</span>'}</td>
+            <td><div>${esc(r.site_id)}</div><div class="muted">${fmtTime(r.extracted_at)}</div></td>
+          </tr>`;
+        }).join("");
+        $("records-tbody").innerHTML = rows || '<tr><td colspan="6" class="empty">暂无匹配的记录（可换个筛选条件，或点上方「立即采集全部站点」抓一轮新数据）</td></tr>';
+      }
+
+      function taskRowHtml(t) {
+        const isErr = t.status === "dead_letter" || t.status === "retry_wait" || t.status === "failed";
+        const badge = statusBadge(t.status);
+        const err = t.last_error
+          ? `<div class="err-text mono">${esc(t.last_error)}</div>`
+          : `<span class="muted">尝试 ${esc(t.attempt || 0)}/${esc(t.max_attempts || 0)} · 无报错</span>`;
+        return `<tr class="${isErr ? "row-error" : ""}">
+          <td><strong>${esc(t.site_id)}</strong><div class="muted mono">${esc(t.action)}</div></td>
+          <td><span class="badge badge-neutral">${esc(t.worker_type || "—")}</span></td>
+          <td>${badge}</td>
+          <td class="mono">${fmtTime(t.updated_at)}</td>
+          <td>${err}</td>
+        </tr>`;
+      }
+
+      async function loadTasks() {
+        const raw = $("filter-task-status").value;
+        let tasks = [];
+        if (raw === "__errors") {
+          const [r1, r2] = await Promise.all([
+            fetchJson("/api/tasks?status=retry_wait&limit=60"),
+            fetchJson("/api/tasks?status=dead_letter&limit=60"),
+          ]);
+          tasks = [...(r1.tasks || []), ...(r2.tasks || [])];
+          tasks.sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at)));
+        } else {
+          const params = new URLSearchParams({ limit: "30" });
+          if (raw) params.set("status", raw);
+          const data = await fetchJson("/api/tasks?" + params.toString());
+          tasks = data.tasks || [];
+        }
+        $("tasks-count").textContent = `显示 ${tasks.length} 条`;
+        $("tasks-tbody").innerHTML = tasks.length
+          ? tasks.map(taskRowHtml).join("")
+          : '<tr><td colspan="5" class="empty">当前筛选下暂无任务记录</td></tr>';
+      }
+
+      async function runMaintenance(kind, btn, label, fn) {
+        if (state.busy[kind]) {
+          notify("warn", `「${label}」正在执行中，请勿重复点击。`);
+          return;
+        }
+        state.busy[kind] = true;
+        const oldHtml = btn.innerHTML;
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spin"></span> 执行中…';
+        setActionNote(`正在执行「${label}」，请稍候，页面其余只读浏览功能不受影响…`);
+        try {
+          const res = await fn();
+          if (kind === "collect" && res.started === false && res.running) {
+            notify("warn", res.message || "全站采集正在运行中。");
+          } else if (res.ok) {
+            notify("ok", res.message || `${label}完成。`);
+          } else {
+            notify("err", res.message || res.error || `${label}未完全成功。`);
+          }
+          setActionNote(res.message || "");
+          await refreshAll();
+        } catch (err) {
+          notify("err", `${label}请求失败：${err.message}`);
+          setActionNote(`${label}请求失败：${err.message}`);
+        } finally {
+          state.busy[kind] = false;
+          btn.disabled = false;
+          btn.innerHTML = oldHtml;
+        }
+      }
+
+      // Wire events
+      $("btn-refresh").addEventListener("click", refreshAll);
+      $("btn-collect").addEventListener("click", () => {
+        runMaintenance("collect", $("btn-collect"), "立即采集全部站点", () => postJson("/api/actions/collect"));
+      });
+      function isDryRun() { return $("chk-dry-run").checked; }
+      $("btn-gc").addEventListener("click", () => {
+        const dry = isDryRun();
+        if (!dry && !window.confirm("确认清理过期缓存？\n\n只清理 14 天前的临时网页快照与旧任务日志，绝不删除你的榜单数据。")) return;
+        runMaintenance(
+          "gc", $("btn-gc"), dry ? "清理过期缓存（预览）" : "清理过期缓存",
+          () => postJson("/api/actions/gc", { dry_run: dry })
+        );
+      });
+      $("btn-archive").addEventListener("click", () => {
+        const dry = isDryRun();
+        if (!dry && !window.confirm("确认归档历史数据？\n\n将 90 天前的旧记录压缩转存进冷库 Parquet（数据不会丢失）。")) return;
+        runMaintenance(
+          "archive", $("btn-archive"), dry ? "归档历史数据（预览）" : "归档历史数据",
+          () => postJson("/api/actions/archive", { dry_run: dry })
+        );
+      });
+      // Changing preview mode restores friendly guidance instead of stale task summary.
+      $("chk-dry-run").addEventListener("change", () => {
+        setActionNote(isDryRun()
+          ? "已开启「先看效果」：点清理或归档只会预览结果，不会真的删除或改动数据。"
+          : "已关闭「先看效果」：接下来点击清理或归档会真正执行（执行前仍会弹窗确认）。");
+      });
+
+      $("filter-site").addEventListener("change", loadRecords);
+      $("filter-board").addEventListener("change", loadRecords);
+      $("filter-limit").addEventListener("change", loadRecords);
+      $("filter-q").addEventListener("input", () => {
+        clearTimeout(state.recordsTimer);
+        state.recordsTimer = setTimeout(loadRecords, 240);
+      });
+      $("btn-records-reset").addEventListener("click", () => {
+        $("filter-site").value = "";
+        $("filter-board").value = "";
+        $("filter-q").value = "";
+        $("filter-limit").value = "50";
+        loadRecords();
+      });
+      $("filter-task-status").addEventListener("change", loadTasks);
+
+      function openHelp() { $("help-backdrop").classList.add("open"); }
+      function closeHelp() { $("help-backdrop").classList.remove("open"); }
+      $("btn-help").addEventListener("click", openHelp);
+      $("help-close").addEventListener("click", closeHelp);
+      $("help-backdrop").addEventListener("click", (e) => {
+        if (e.target === $("help-backdrop")) closeHelp();
+      });
+
+      $("drawer-close").addEventListener("click", closeDrawer);
+      $("drawer-backdrop").addEventListener("click", closeDrawer);
+      document.addEventListener("keydown", (e) => {
+        if (e.key !== "Escape") return;
+        if ($("help-backdrop").classList.contains("open")) closeHelp();
+        else closeDrawer();
+      });
+
+      (async function init() {
+        try {
+          await ensureSitesLoaded();
+        } catch (err) {
+          notify("err", "站点清单加载失败：" + err.message);
+        }
+        await refreshAll();
+      })();
+    })();
+  </script>
+</body>
+</html>

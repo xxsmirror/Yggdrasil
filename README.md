@@ -12,11 +12,11 @@
 conda env create -f environment.yml
 conda activate Yggdrasil
 
-# 已有 Yggdrasil 环境时安装/更新日常全套依赖（http + excel + lake + dev）：
+# 已有 Yggdrasil 环境时安装/更新日常全套依赖（http + excel + lake + ui + dev）：
 python -m pip install -e ".[all]"
 ```
 
-- 可选依赖组：`[http]`（httpx + curl-cffi）、`[excel]`、`[lake]`（pyarrow + zstandard）、`[browser]`、`[media]`、`[dev]`。核心默认依赖与 `ygg-export` 均不强依赖 `pyarrow`。
+- 可选依赖组：`[http]`（httpx + curl-cffi）、`[excel]`、`[lake]`（pyarrow + zstandard）、`[ui]`（fastapi + uvicorn，本地网页控制台）、`[browser]`、`[media]`、`[dev]`。核心默认依赖与 `ygg-export` 均不强依赖 `pyarrow` 或 `fastapi`。
 - 新机器完整 3 步迁移、缺包降级行为与 PowerShell 避坑指南见 **`docs/MIGRATION.md`**。
 
 ## 2. 日常最常用命令
@@ -37,7 +37,19 @@ ygg docs sync --check                           # 检查自动文档是否与代
 
 > 完整子命令、参数与选项清单请查阅自动生成的 **`docs/CLI_REFERENCE.md`**（`ygg <cmd> --help` 亦可查看）；各站点代理模式、限速与定时计划见 **`docs/SITES_CATALOG.md`**。修改命令或 manifest 后请运行 `ygg docs sync` 刷新文档。
 
-## 3. Windows 无人值守定时采集
+## 3. 本地网页控制台与桌面双击启动（可选 `[ui]`）
+
+温润米纸风本地实验台：一键全站采集、空间回收 GC / 冷湖归档（支持 dry-run 预演开关）、单站隔离体检抽屉、最新榜单只读搜索、异常任务标红（需 `[ui]`，已含于 `.[all]`）：
+
+```powershell
+ygg ui                                          # 默认 http://127.0.0.1:8765，自动打开浏览器（--no-browser 可关闭）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\launch_ui.ps1   # 免激活 Conda、自动读 .env 与默认代理
+
+# 生成桌面「Yggdrasil 控制台.lnk」（-WhatIf 预演、-Remove 移除；双击图标即可启动并自动开浏览器）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\create_desktop_shortcut.ps1
+```
+
+## 4. Windows 无人值守定时采集
 
 无需预先 `conda activate` 或手动配置代理（读取 `.env`，未配置代理时默认 `http://127.0.0.1:7897`），日志写入 `.ygg_data/logs/daily.log`：
 
@@ -49,7 +61,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_daily_collect.
 powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install_scheduled_task.ps1 -Time "12:00"
 ```
 
-## 4. 商业拆包交付（`ygg-export`）
+## 5. 商业拆包交付（`ygg-export`）
 
 ```powershell
 ygg-export <site_id> --out ./deliver/pkg --sink csv --plan-only   # 预览裁剪清单（不落盘）
@@ -58,7 +70,7 @@ ygg-export <site_id> --out ./deliver/pkg --sink excel --overwrite # 生成独立
 
 交付包只包含目标站点所需的最小核心模块、声明的 capability 与依赖，绝不夹带其他站点、`.env`、cookies 或运行时数据库。
 
-## 5. 文档导航与测试
+## 6. 文档导航与测试
 
 | 需求 | 入口 |
 | --- | --- |
