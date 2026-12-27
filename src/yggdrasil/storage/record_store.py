@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,24 @@ def _apply_pragmas(conn: sqlite3.Connection) -> None:
     cur.execute("PRAGMA synchronous=NORMAL;")
     cur.execute("PRAGMA foreign_keys=ON;")
     cur.close()
+
+
+@dataclass(frozen=True)
+class EntityLatest:
+    """Permanent lightweight anchor pointing at an entity's latest known state.
+
+    Unlike ``records`` rows (which may be archived or pruned by lifecycle GC),
+    anchor rows in ``entity_latest`` are tiny and persist, so Watch diffing can
+    always recognize a previously seen ``content_hash`` as *not* first-seen.
+    """
+
+    site_id: str
+    schema_id: str
+    entity_key: str
+    record_id: str
+    content_hash: str
+    extracted_at: datetime
+    updated_at: datetime
 
 
 class RecordStore:
@@ -78,7 +97,67 @@ class RecordStore:
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_site ON records(site_id);"
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS entity_latest (
+                site_id      TEXT NOT NULL,
+                schema_id    TEXT NOT NULL,
+                entity_key   TEXT NOT NULL,
+                record_id    TEXT NOT NULL,
+                content_hash TEXT NOT NULL,
+                extracted_at TEXT NOT NULL,
+                updated_at   TEXT NOT NULL,
+                PRIMARY KEY (site_id, schema_id, entity_key)
+            );
+            """
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entity_latest_site_entity "
+            "ON entity_latest(site_id, entity_key);"
+        )
         cur.close()
+        self._backfill_entity_latest()
+
+    def _backfill_entity_latest(self) -> None:
+        """One-time backfill from legacy ``records`` when ``entity_latest`` is empty."""
+        cur = self._conn.cursor()
+        try:
+            cur.execute("BEGIN IMMEDIATE;")
+            cur.execute("SELECT COUNT(*) AS c FROM entity_latest;")
+            anchors = int(cur.fetchone()["c"])
+            if anchors == 0:
+                cur.execute("SELECT COUNT(*) AS c FROM records;")
+                records_count = int(cur.fetchone()["c"])
+                if records_count > 0:
+                    cur.execute(
+                        """
+                        INSERT INTO entity_latest (
+                            site_id, schema_id, entity_key, record_id,
+                            content_hash, extracted_at, updated_at
+                        )
+                        SELECT site_id, schema_id, entity_key, record_id,
+                               content_hash, extracted_at, extracted_at
+                        FROM (
+                            SELECT site_id, schema_id, entity_key, record_id,
+                                   content_hash, extracted_at,
+                                   ROW_NUMBER() OVER (
+                                       PARTITION BY site_id, schema_id, entity_key
+                                       ORDER BY extracted_at DESC, record_id DESC
+                                   ) AS rn
+                            FROM records
+                        )
+                        WHERE rn = 1;
+                        """
+                    )
+            cur.execute("COMMIT;")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            cur.close()
 
     def close(self) -> None:
         self._conn.close()
@@ -98,9 +177,12 @@ class RecordStore:
             extracted_at=_parse_dt(row["extracted_at"]),
         )
 
-    def save(self, record: Record) -> None:
+    def save(self, record: Record, *, now: datetime | None = None) -> None:
+        """Atomically upsert ``record`` and its ``entity_latest`` anchor."""
+        ts_iso = _iso(now) if now is not None else _iso(record.extracted_at)
         cur = self._conn.cursor()
         try:
+            cur.execute("BEGIN IMMEDIATE;")
             cur.execute(
                 """
                 INSERT INTO records (
@@ -131,6 +213,119 @@ class RecordStore:
                     _iso(record.extracted_at),
                 ),
             )
+            cur.execute(
+                """
+                INSERT INTO entity_latest (
+                    site_id, schema_id, entity_key, record_id,
+                    content_hash, extracted_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(site_id, schema_id, entity_key) DO UPDATE SET
+                    record_id = excluded.record_id,
+                    content_hash = excluded.content_hash,
+                    extracted_at = excluded.extracted_at,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    record.site_id,
+                    record.schema_id,
+                    record.entity_key,
+                    record.record_id,
+                    record.content_hash,
+                    _iso(record.extracted_at),
+                    ts_iso,
+                ),
+            )
+            cur.execute("COMMIT;")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
+        finally:
+            cur.close()
+
+    @staticmethod
+    def _row_to_anchor(row: sqlite3.Row) -> EntityLatest:
+        return EntityLatest(
+            site_id=row["site_id"],
+            schema_id=row["schema_id"],
+            entity_key=row["entity_key"],
+            record_id=row["record_id"],
+            content_hash=row["content_hash"],
+            extracted_at=_parse_dt(row["extracted_at"]),
+            updated_at=_parse_dt(row["updated_at"]),
+        )
+
+    def get_entity_latest(
+        self, site_id: str, schema_id: str, entity_key: str
+    ) -> EntityLatest | None:
+        """Exact anchor lookup by ``(site_id, schema_id, entity_key)``."""
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT * FROM entity_latest "
+                "WHERE site_id = ? AND schema_id = ? AND entity_key = ? LIMIT 1;",
+                (site_id, schema_id, entity_key),
+            )
+            row = cur.fetchone()
+            return self._row_to_anchor(row) if row is not None else None
+        finally:
+            cur.close()
+
+    def latest_anchor(
+        self, site_id: str, entity_key: str, schema_id: str | None = None
+    ) -> EntityLatest | None:
+        """Return the latest permanent anchor for ``(site_id, entity_key)``.
+
+        Works even when all historical rows for that entity have been removed
+        from ``records`` (archived to cold storage or pruned).
+        """
+        cur = self._conn.cursor()
+        try:
+            if schema_id is not None:
+                cur.execute(
+                    "SELECT * FROM entity_latest "
+                    "WHERE site_id = ? AND schema_id = ? AND entity_key = ? LIMIT 1;",
+                    (site_id, schema_id, entity_key),
+                )
+            else:
+                cur.execute(
+                    "SELECT * FROM entity_latest "
+                    "WHERE site_id = ? AND entity_key = ? "
+                    "ORDER BY extracted_at DESC, updated_at DESC LIMIT 1;",
+                    (site_id, entity_key),
+                )
+            row = cur.fetchone()
+            return self._row_to_anchor(row) if row is not None else None
+        finally:
+            cur.close()
+
+    def list_entity_latest(
+        self,
+        site_id: str | None = None,
+        schema_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[EntityLatest]:
+        """List permanent anchors with optional site/schema filters."""
+        query = "SELECT * FROM entity_latest"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if site_id is not None:
+            clauses.append("site_id = ?")
+            params.append(site_id)
+        if schema_id is not None:
+            clauses.append("schema_id = ?")
+            params.append(schema_id)
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY updated_at DESC, entity_key ASC LIMIT ? OFFSET ?;"
+        params.extend([limit, offset])
+        cur = self._conn.cursor()
+        try:
+            cur.execute(query, params)
+            return [self._row_to_anchor(r) for r in cur.fetchall()]
         finally:
             cur.close()
 

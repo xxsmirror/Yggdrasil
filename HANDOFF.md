@@ -1,8 +1,50 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 8：底座通用性封坑与 AI 零读源码开发接口固化** — **DONE — awaiting user confirmation to commit.**
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
+- Active Stage: **Slice 9A：v1.2 存储生命周期地基、快照透明 Zstd 压缩、空间治理与迁移依赖规范** — **DONE — awaiting user confirmation to commit.**
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
+
+## Slice 9A Completion Record（存储生命周期地基 + Zstd 透明压缩 + 空间治理 + 迁机规范）
+- **1. 依赖分组标准化、environment.yml 与迁机文档**
+  - `pyproject.toml`：`[http]` 已含 `curl-cffi>=0.7,<1`；新增 `[lake] = ["pyarrow>=15.0", "zstandard>=0.22"]`；新增 `[all]` 汇总 `http`/`excel`/`lake`/`dev` 全部包（不含重型 `browser`/`media`）。核心 `dependencies` 仍为 `pydantic`/`pyyaml`/`typer`，不含 `pyarrow`/`zstandard`；`ygg-export` 依赖不变。
+  - 新增 `environment.yml`（`name: Yggdrasil`、`python=3.11`、pip editable `-e .[all]`）。
+  - 新增 `docs/MIGRATION.md`：核心包 vs 各可选组包功能对照表（含缺包降级行为）、新机器 3 步迁移指南（`conda env create -f environment.yml` → `python -m pip install -e ".[all]"` → 迁移 `.ygg_data/` 与 `.env` → `ygg status` + `ygg storage stats` 验收）及 PowerShell 避坑（`python -m pip`、extras 引号、`$env:YGG_HTTP_PROXY` 设置/清除/`setx` 区别等）。
+  - 顺带在 `[tool.ruff.lint]` 显式固定 `select = ["E4", "E7", "E9", "F"]`：当前环境 ruff 为 `0.17.8`，新版默认开启扩展规则集（`--isolated` 下也会在既有 `sites/` 插件代码报 9 个历史告警），显式固定保持经典默认规则，避免 ruff 版本漂移污染未改动的 `sites/`。
+- **2. `RecordStore` 永久锚点表 `entity_latest`（`storage/record_store.py`）**
+  - 新表主键 `(site_id, schema_id, entity_key)`，列含 `record_id`/`content_hash`/`extracted_at`/`updated_at`。
+  - `save()` 在 `BEGIN IMMEDIATE` 事务内原子 upsert `records` + `entity_latest`；`_create_schema` 在 `BEGIN IMMEDIATE` 内检测 `entity_latest` 为空且 `records` 非空时用窗口函数 `ROW_NUMBER() OVER (PARTITION BY ... ORDER BY extracted_at DESC, record_id DESC)` 一次性回填（仅空表回填一次，重开不覆盖更新后的锚点）。
+  - 查询接口：`get_entity_latest`、`latest_anchor(site_id, entity_key, schema_id=None)`、`list_entity_latest` 与 `EntityLatest` frozen dataclass；`storage/__init__.py` 保持不新增导出（保护 `exporter` 最小拷贝清单）。
+  - `WatchWorker._save_with_diff` 优先读 `latest_anchor` 的 `content_hash`（无锚点再回退 `RecordStore.latest`）：历史 `records` 行被删除/归档后，相同内容不误报 `first_seen`、不重复派生 graph 任务；真实变更仍发 `diff_detected`（`first_seen=False`）并派生 graph 任务。
+- **3. `ArtifactStore` 透明 Zstd 压缩与留存分级（`storage/artifact_store.py`）**
+  - `compress` 开关（构造参数 `compress: bool | None`；`None` 时读环境变量 `YGG_ARTIFACT_COMPRESS`，默认 `0`）：开启且已安装 `zstandard`（函数内懒加载，顶层零 import）时，`text/*`、`application/json`、`application/xml`、`+json/+xml` 及文本扩展落盘为 `.<ext>.zst`；`.png/.jpg/.jpeg/.webp/.mp4/.zip/.gz/.zst/.pdf` 等媒体与已压缩格式跳过压缩原样存；未装 `zstandard` 优雅回退原样落盘。
+  - `storage_uri` 指向真实磁盘文件（压缩时含 `.zst` 后缀）；`content_hash`/`byte_size` 始终对应原始未压缩字节；`read_bytes()` 自动识别 `.zst` 透明解压，对上层无感（若读取 `.zst` 时环境缺 `zstandard`，抛带安装指引的 `RuntimeError`）。
+  - 设计说明（重要）：裸 `ArtifactStore(root)` 默认 `compress=False` 是为了不破坏既有 `yggdrasil.testing.run_watch_once` 与 `sites/*/tests/` 中直接对 `artifact_paths[0]`（`pathlib.Path`）调用 `.read_bytes()` 期待原始字节的断言（`testing.py` 与 `sites/` 均不在本次允许修改范围）。生产 `ygg run` CLI 在 `run_worker_pool` 作用域内默认注入 `YGG_ARTIFACT_COMPRESS=1`（`try/finally` 恢复原值，支持用户显式设 `0` 关闭，无跨测试环境泄漏）。
+  - 留存分级：`retention_class` 支持 `"normal"`（默认，无 sidecar 文件）与 `"diagnostic"`（写 `<file>.meta.json` 记录 `retention_class`/`updated_at`）；`set_retention_class`/`get_retention_class`/`meta_path_for` 支持跨实例持久读取。
+- **4. Watch 失败 / 0 记录自动标记 diagnostic 快照**
+  - `WatchWorker` 跟踪当前任务 `_current_artifact_uris`（含 `ctx.artifact_writer` 即时写入与 lite 抓取快照）；任务成功但 `result.records` 为空时，或在 `run_once` 异常分支经 `mark_failed_safe(..., artifact_store=..., storage_uris=...)` 标记已落盘快照为 `diagnostic`。
+  - `_dispatch.py` 新增纯辅助函数 `mark_artifacts_diagnostic`（带 `getattr` 能力守卫），`mark_failed_safe` 仅追加可选关键字参数（默认行为与 GraphWorker/导出包完全兼容）。
+- **5. 三档生命周期策略（`src/yggdrasil/storage/policy.py`，纯 frozen dataclass）**
+  - `daily_lossless`（默认绑 `ranking.item`）：热 90 天，冷层无损日明细 + 月度汇总。
+  - `high_freq_decay`（默认绑 `ranking.intraday`、`metric.tick`）：热 14 天、温 90 天（`downsample_warm=True` 降采样并清理超期明细），冷层周/月汇总。
+  - `text_archive`（默认绑 `comment.item`、`article.item`）：热 90 天，冷层按月大块 Zstd 无损归档，预留默认关闭的 `MinSignalFilterConfig(enabled=False)`。
+  - 全局空间参数：`normal_artifact_ttl_days=14`、`diagnostic_artifact_ttl_days=60`、`artifact_max_bytes=5*1024**3`（5 GB）、`succeeded_task_ttl_days=30`、`event_ttl_days=90`。
+  - `StoragePolicy.resolve(schema_id=..., site_id=...)`（别名 `policy_for`）支持按 `site_overrides` > `schema_overrides` > `schema_bindings` > `default_policy_name` 解析（值可为策略名或自定义 `RetentionPolicy` 实例）。
+- **6. 空间观测与回收引擎（`src/yggdrasil/storage/gc.py`）与 CLI**
+  - `collect_storage_stats(data_dir) -> StorageStats`：纯只读 SQL（`PRAGMA query_only = ON`，关闭时正常回收 `-wal`/`-shm`，绝不残留临时文件或建表）统计 `db`（兼容根目录 `*.db` 与 `db/*.db`）、`lake`、`artifacts`、`media` 的文件数、字节数、各表行数及 `by_site`/`by_schema`（`db` 层取 `records` 分布）与快照 `by_retention` 分布。
+  - `run_storage_gc(data_dir, policy=None, *, dry_run=False, now=None) -> GCReport`：
+    1. 按 mtime 清理超期 `normal`（>14d）/`diagnostic`（>60d）快照并连同其 sidecar 一并删除；
+    2. 剩余快照总体积仍超 `artifact_max_bytes` 时，按 mtime 从旧到新仅淘汰 `normal`（`diagnostic` 受配额保护不淘汰）直至 ≤ 阈值；
+    3. 清理 `tasks.db` 中 `status='succeeded' AND updated_at < cutoff`（严格保留 `dead_letter`/`retry_wait`/`pending`/`leased`）与 `events.db` 中 `created_at < cutoff`；
+    4. 对删过行的 DB 执行 `PRAGMA incremental_vacuum`、`wal_checkpoint(TRUNCATE)` 与 `VACUUM`（若并发锁冲突将错误记入 `vacuum_errors` 不静默）。
+  - `dry_run=True` 用 `query_only` 只读预演，报告 `files_deleted`/`bytes_freed`/`rows_deleted` 预估值但不删任何文件/行、不改 DB 大小。
+  - CLI 注册 `ygg storage stats`（分层表格 + 表行数 + site/schema/retention 分布）与 `ygg storage gc [--dry-run]`。
+- **本机环境变动与验证（Conda env `Yggdrasil`，Python 3.11.18）**
+  - 已在 Conda `Yggdrasil` 中通过 `python -m pip install "zstandard>=0.22"` 安装 `zstandard 0.26.0` 以实测真实 `.zst` 压缩/解压与 Zstd 魔数；`pyarrow` 本期运行代码零引用故未安装（后续湖仓 Parquet 冷层落地前用户可按文档运行 `python -m pip install -e ".[lake]"`）。
+  - `ruff check src sites tests` → **All checks passed!**
+  - `pytest -q`（zstandard 已装）→ **298 passed in ~31.7s**（含 AST 边界审计、`tests/export/` 黑盒冒烟）。
+  - 模拟全环境缺失 `zstandard`（`sys.modules['zstandard']=None` 启动 pytest）→ **297 passed, 1 skipped**（真实 zstd 用例经 `importorskip` 优雅跳过，其余 fake zstd 逻辑用例照常全绿）。
+  - CLI 冒烟：对真实 `.ygg_data` 的数据库副本运行 `python -m yggdrasil --data-dir <副本> storage stats`、`storage gc --dry-run`、`storage --help` 均正常输出（未触碰真实 `.ygg_data`）。本沙箱验证使用工作区内 `TEMP`/`TMP`/`TMPDIR` 与 `-p no:cacheprovider --basetemp` 规避系统 Temp ACL 限制，验证后已清理。
+- Scope respected：`sites/` 零改动；`contracts/`、`testing.py`、`exporter/`、`capabilities/`、`runner.py`、`graph`/`media` worker 零改动；`storage/__init__.py`、`record_store.py`、`artifact_store.py` 保持自包含以兼容 `exporter` 最小文件拷贝；未执行 Git 提交。
 - Slice 0 (Stage 2): **DONE — committed.**
 - Slice 1 (storage layer): **DONE — committed.**
 - Slice 2 (capabilities + plugin_loader): **DONE — committed.**

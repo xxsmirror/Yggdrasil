@@ -30,6 +30,7 @@ from yggdrasil.runtime.plugin_loader import load_and_assemble
 from yggdrasil.runtime.workers._dispatch import (
     _enqueue_spec,
     execute_plugin,
+    mark_artifacts_diagnostic,
     mark_failed_safe,
     new_id,
     persist_plugin_artifacts,
@@ -69,6 +70,7 @@ class WatchWorker:
         self._lease_owner = lease_owner or f"watch-{new_id()}"
         self._lease_ttl = lease_ttl_seconds
         self.last_artifacts: list[Artifact] = []
+        self._current_artifact_uris: list[str] = []
 
     def _save_with_diff(
         self,
@@ -83,9 +85,26 @@ class WatchWorker:
         Real change (existed with a different hash) -> record + event + a
         derived ``graph`` task for the entity (cross-workshop dispatch).
         No change -> silent skip.
+
+        Diff lookup prefers the permanent ``entity_latest`` anchor so pruning
+        archived rows from ``records`` never causes false first-sight diffs.
         """
-        existing = self._record_store.latest(record.site_id, record.entity_key)
-        if existing is not None and existing.content_hash == record.content_hash:
+        anchor = self._record_store.latest_anchor(
+            record.site_id, record.entity_key, schema_id=record.schema_id
+        )
+        if anchor is None:
+            anchor = self._record_store.latest_anchor(
+                record.site_id, record.entity_key
+            )
+        existing = None
+        if anchor is not None:
+            existing_hash: str | None = anchor.content_hash
+            seen_before = True
+        else:
+            existing = self._record_store.latest(record.site_id, record.entity_key)
+            existing_hash = existing.content_hash if existing is not None else None
+            seen_before = existing is not None
+        if seen_before and existing_hash == record.content_hash:
             return  # unchanged -> silent skip, no noise
 
         self._record_store.save(record)
@@ -100,7 +119,7 @@ class WatchWorker:
                 metadata={
                     "entity_key": record.entity_key,
                     "schema_id": record.schema_id,
-                    "first_seen": existing is None,
+                    "first_seen": not seen_before,
                 },
                 created_at=record.extracted_at,
             )
@@ -108,7 +127,7 @@ class WatchWorker:
         # Derive a graph task only on a *real change* (not first sight), so the
         # graph workshop re-fetches the changed entity. Dispatch is via the
         # TaskStore ledger — watch never imports the graph worker.
-        if existing is not None:
+        if seen_before:
             target_url = record.data.get("url") if isinstance(record.data, dict) else None
             spec = TaskSpec(
                 site_id=record.site_id,
@@ -155,6 +174,7 @@ class WatchWorker:
                 ext=ext,
             )
             sink.append(saved)
+            self._current_artifact_uris.append(saved.storage_uri)
             return saved
 
         return _write
@@ -167,6 +187,8 @@ class WatchWorker:
         fixed_now: datetime | None = None,
     ) -> None:
         """Execute one claimed watch task end-to-end with diff-aware saving."""
+        self.last_artifacts = []
+        self._current_artifact_uris = []
         writer_saved: list[Artifact] = []
         manifest, plugin, ctx = load_and_assemble(
             self._sites_dir,
@@ -191,6 +213,7 @@ class WatchWorker:
                 etag=resp.etag,
                 fetched_at=now,
             )
+            self._current_artifact_uris.append(lite_artifact.storage_uri)
             result = execute_plugin(
                 "lite",
                 task=task,
@@ -234,6 +257,10 @@ class WatchWorker:
         self.last_artifacts = (
             ([lite_artifact] if lite_artifact is not None else []) + plugin_artifacts
         )
+        self._current_artifact_uris.extend(a.storage_uri for a in self.last_artifacts)
+        if not result.records:
+            # Zero parsed records: keep raw snapshots longer as diagnostic evidence.
+            mark_artifacts_diagnostic(self._artifact_store, self._current_artifact_uris)
 
         if self._clock is not None:
             done_at = utc_now(self._clock())
@@ -255,7 +282,15 @@ class WatchWorker:
         try:
             self._process(task, ts, fixed_now=fixed_now)
         except Exception as exc:  # noqa: BLE001 - classified & recorded below
-            mark_failed_safe(self._task_store, task, self._lease_owner, exc, now=ts)
+            mark_failed_safe(
+                self._task_store,
+                task,
+                self._lease_owner,
+                exc,
+                now=ts,
+                artifact_store=self._artifact_store,
+                storage_uris=self._current_artifact_uris,
+            )
         return task
 
     def run_until_empty(

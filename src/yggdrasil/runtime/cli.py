@@ -27,6 +27,8 @@ from yggdrasil.runtime.runner import run_worker_pool
 from yggdrasil.runtime.scheduler import run_loop as scheduler_run_loop
 from yggdrasil.runtime.scheduler import tick as scheduler_tick
 from yggdrasil.runtime.site_test import run_site_test
+from yggdrasil.storage.gc import collect_storage_stats, format_bytes, run_storage_gc
+from yggdrasil.storage.policy import StoragePolicy
 from yggdrasil.storage.record_store import EventStore, RecordStore
 from yggdrasil.storage.task_store import TaskStore
 
@@ -38,6 +40,8 @@ site_app = typer.Typer(help="Inspect and scaffold site plugins.", no_args_is_hel
 app.add_typer(site_app, name="site")
 schedule_app = typer.Typer(help="Periodic task dispatch.", no_args_is_help=True)
 app.add_typer(schedule_app, name="schedule")
+storage_app = typer.Typer(help="Storage stats and lifecycle GC.", no_args_is_help=True)
+app.add_typer(storage_app, name="storage")
 
 # Module-level config populated by the root callback (single-process CLI).
 _state: dict[str, Path] = {"data_dir": Path(".ygg_data"), "sites_dir": Path("sites")}
@@ -345,14 +349,28 @@ def run(
     if worker not in ("watch", "graph", "media"):
         typer.echo(f"unsupported worker for CLI run: {worker}")
         raise typer.Exit(code=1)
-    stats = run_worker_pool(
-        worker,
-        _state["data_dir"],
-        _state["sites_dir"],
-        concurrency=concurrency,
-        max_tasks=max_tasks,
-        once=once,
-    )
+    # Production CLI worker runs enable transparent Zstd snapshot compression
+    # by default when [lake]/zstandard is installed (YGG_ARTIFACT_COMPRESS=0
+    # explicitly disables it; bare Python ArtifactStore stays uncompressed).
+    # Scope the env default strictly to run_worker_pool so in-process callers
+    # (e.g. Typer CliRunner tests) never observe leaked environment state.
+    had_env = "YGG_ARTIFACT_COMPRESS" in os.environ
+    prev_env = os.environ.get("YGG_ARTIFACT_COMPRESS")
+    os.environ.setdefault("YGG_ARTIFACT_COMPRESS", "1")
+    try:
+        stats = run_worker_pool(
+            worker,
+            _state["data_dir"],
+            _state["sites_dir"],
+            concurrency=concurrency,
+            max_tasks=max_tasks,
+            once=once,
+        )
+    finally:
+        if had_env and prev_env is not None:
+            os.environ["YGG_ARTIFACT_COMPRESS"] = prev_env
+        else:
+            os.environ.pop("YGG_ARTIFACT_COMPRESS", None)
     typer.echo(
         f"worker={worker} processed={stats.processed} "
         f"succeeded={stats.succeeded} failed={stats.failed}"
@@ -445,6 +463,78 @@ def schedule_run(
         typer.echo(f"scheduler dispatched {len(enqueued)} task(s)")
     finally:
         store.close()
+
+
+@storage_app.command("stats")
+def storage_stats() -> None:
+    """Print disk usage, SQLite table rows, and record distributions per layer."""
+    report = collect_storage_stats(_state["data_dir"])
+    typer.echo(f"storage stats: {report.data_dir}")
+    header = f"{'LAYER':<12} {'FILES':>8} {'BYTES':>14}  {'SIZE':<12}"
+    typer.echo(header)
+    typer.echo("-" * len(header))
+    for name, layer in report.layers.items():
+        typer.echo(
+            f"{name:<12} {layer.file_count:>8} {layer.byte_size:>14}  "
+            f"{format_bytes(layer.byte_size):<12}"
+        )
+    typer.echo(
+        f"total: files={report.total_files} bytes={report.total_bytes} "
+        f"({format_bytes(report.total_bytes)})"
+    )
+
+    db_layer = report.layers["db"]
+    typer.echo("sqlite tables (rows):")
+    if db_layer.tables:
+        for table, count in sorted(db_layer.tables.items()):
+            typer.echo(f"  {table}: {count}")
+    else:
+        typer.echo("  (none)")
+
+    def _fmt_dist(dist: dict[str, int]) -> str:
+        if not dist:
+            return "-"
+        items = sorted(dist.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
+        return ", ".join(f"{k}={v}" for k, v in items)
+
+    typer.echo(f"records by site_id: {_fmt_dist(db_layer.by_site)}")
+    typer.echo(f"records by schema_id: {_fmt_dist(db_layer.by_schema)}")
+    art = report.layers["artifacts"]
+    typer.echo(
+        f"snapshots by retention: normal={art.by_retention.get('normal', 0)} "
+        f"diagnostic={art.by_retention.get('diagnostic', 0)}"
+    )
+
+
+@storage_app.command("gc")
+def storage_gc(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview reclamation without deleting anything."
+    ),
+) -> None:
+    """Run snapshot TTL/quota eviction and DB row TTL cleanup."""
+    report = run_storage_gc(
+        _state["data_dir"], StoragePolicy(), dry_run=dry_run
+    )
+    mode = "dry-run (nothing deleted)" if dry_run else "completed"
+    typer.echo(f"storage gc {mode}:")
+    typer.echo(
+        f"  snapshots deleted: {report.files_deleted} "
+        f"(ttl={report.ttl_artifacts_deleted}, quota={report.quota_artifacts_evicted}), "
+        f"bytes={report.artifacts_bytes_freed} ({format_bytes(report.artifacts_bytes_freed)})"
+    )
+    typer.echo(
+        f"  rows deleted: {report.rows_deleted} "
+        f"(tasks_succeeded={report.tasks_deleted}, events={report.events_deleted})"
+    )
+    typer.echo(
+        f"  sqlite bytes reclaimed: {report.db_bytes_reclaimed}; "
+        f"total bytes freed: {report.bytes_freed} ({format_bytes(report.bytes_freed)})"
+    )
+    if report.vacuum_errors:
+        typer.echo("  vacuum warnings:")
+        for err in report.vacuum_errors:
+            typer.echo(f"    {err}")
 
 
 if __name__ == "__main__":

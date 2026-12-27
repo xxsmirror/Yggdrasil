@@ -25,12 +25,20 @@ sites/          # 站点插件（一个网站 = 一个子目录）
 
 ```powershell
 conda activate Yggdrasil
-pip install -e ".[http,excel,dev]"
+python -m pip install -e ".[all]"          # 日常全套：http + excel + lake + dev
+# 也可按需只装部分组：
+python -m pip install -e ".[http,excel,dev]"
 ```
 
-- `[http]`：真实网络采集（httpx）
-- `[excel]`：Excel 导出（openpyxl）
+- `[http]`：真实网络采集（`httpx` + TLS 指纹 `curl-cffi`）
+- `[excel]`：Excel 导出（`openpyxl`）
+- `[lake]`：存储与冷层扩展（`pyarrow>=15.0` + `zstandard>=0.22`；核心默认依赖与 `ygg-export` 均不强依赖 `pyarrow`）
+- `[all]`：汇总 `http`、`excel`、`lake`、`dev`（不含重型 `browser` / `media`，需要浏览器或 yt-dlp 时再装 `.[browser]` / `.[media]`）
 - `[dev]`：pytest + ruff
+
+> 新建 Conda `Yggdrasil` 环境（Python 3.11）可直接 `conda env create -f environment.yml`。
+> 换机迁移、完整「核心 vs 可选依赖对照表」与 Windows PowerShell 避坑指南见 **`docs/MIGRATION.md`**。
+> 装有 `zstandard` 时，`ygg run` 默认对 HTML/JSON/XML/文本类原始快照透明压缩为 `.zst` 落盘、读取自动解压（`YGG_ARTIFACT_COMPRESS=0` 可关闭；Python 侧可用 `ArtifactStore(root, compress=True)` 显式开启；未装 `zstandard` 自动回退原样存储）。
 
 ### 2. 日常大一统用法（`ygg`）
 
@@ -43,7 +51,12 @@ ygg schedule run --once                    # 定时发条派单（无状态，�
 ygg run --worker graph --max-tasks 50      # 跑一个 worker（watch | graph | media）
 ygg run --worker watch -c 4                # 4 线程并发跑 watch（--concurrency 4）
 ygg status                                 # 查看任务统计、记录数、最近事件
+ygg storage stats                          # 查看 db/lake/artifacts/media 四层占用、表行数与分布
+ygg storage gc --dry-run                   # 预演存储回收（不删任何文件或行）
+ygg storage gc                             # 执行快照分级 TTL/配额淘汰、超期成功任务与事件清理及 vacuum
 ```
+
+快照留存分级：`normal`（默认，14 天 TTL）与 `diagnostic`（60 天 TTL）。当 Watch 任务执行异常或成功但解析为 0 条记录时，关联原始快照会自动升级为 `diagnostic` 保留排错现场；快照配额硬顶默认 5 GB，超限时仅按最旧优先淘汰 `normal` 快照。`RecordStore` 内置永久轻量锚点表 `entity_latest`（老库自动回填），热层 `records` 行清理归档后 Watch 差分仍不会把老条目误判为首次出现。
 
 全局选项：`--data-dir`（env `YGG_DATA_DIR`，默认 `./.ygg_data`）、`--sites-dir`（默认 `./sites`）。
 

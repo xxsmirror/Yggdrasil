@@ -11,7 +11,7 @@ functions (rather than a shared ``BaseCrawler`` god-class) follows
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -223,18 +223,49 @@ def classify_error(exc: BaseException) -> bool:
     )
 
 
+def mark_artifacts_diagnostic(
+    artifact_store: ArtifactStore | None,
+    storage_uris: Iterable[str] | None,
+) -> int:
+    """Mark the given snapshot URIs as ``diagnostic`` for failure forensics.
+
+    No-op when ``artifact_store`` is missing or does not support retention
+    classes, so standalone/exported contracts are never broken.
+    """
+    if artifact_store is None or not storage_uris:
+        return 0
+    setter = getattr(artifact_store, "set_retention_class", None)
+    if not callable(setter):
+        return 0
+    marked = 0
+    for uri in dict.fromkeys(storage_uris):
+        if setter(uri, "diagnostic"):
+            marked += 1
+    return marked
+
+
 def mark_failed_safe(
     task_store: TaskStore,
     task: Task,
     lease_owner: str,
     exc: BaseException,
     now: datetime | None = None,
+    *,
+    artifact_store: ArtifactStore | None = None,
+    storage_uris: Iterable[str] | None = None,
 ) -> None:
-    """Classify ``exc`` and record the failure via :meth:`TaskStore.mark_failed`."""
+    """Classify ``exc`` and record failure via :meth:`TaskStore.mark_failed`.
+
+    When ``artifact_store`` and ``storage_uris`` are supplied, snapshots already
+    saved by the failed attempt are marked ``diagnostic`` so GC keeps them
+    longer for debugging. Omitting them preserves legacy behavior exactly.
+    """
     message = f"{type(exc).__name__}: {exc}"
     task_store.mark_failed(
         task.task_id, lease_owner, message, retryable=classify_error(exc), now=now
     )
+    if artifact_store is not None and storage_uris:
+        mark_artifacts_diagnostic(artifact_store, storage_uris)
 
 
 def _enqueue_spec(
