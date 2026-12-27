@@ -1,8 +1,40 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 9A：v1.2 存储生命周期地基、快照透明 Zstd 压缩、空间治理与迁移依赖规范** — **DONE — awaiting user confirmation to commit.**
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
+- Active Stage: **Slice 9B：冷层 Parquet(Zstd) 两阶段原子归档、静动分离、多分辨率降采样（Rollup）与 Mimir 水位线契约** — **DONE — awaiting user confirmation to commit.**
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7 已提交（`6ab7ce6`）；Slice 8 已提交（`14aad68`）；Slice 9A 已提交（`245b631`）；Slice 9B 已完成实现与全量验证，等待用户验收后再提交 Git（未执行 commit）。
+
+## Slice 9B Completion Record（冷层 Parquet 两阶段归档 + 静动分离 + Rollup + Mimir 契约）
+- **1. 数据湖清单与原子单调水位线（`src/yggdrasil/storage/manifest.py`，纯 stdlib）**
+  - 管理 `<data_dir>/lake/manifest.json`（`format_version=1`、`updated_at`、`watermarks`、`rollups`）。
+  - `watermarks[schema_id]` 含 `archived_before_utc`（严格半开区间上界，`advance_watermark` 保证只增不减）与 `batches` 列表（`batch_id`、`path`（相对 `data_dir` 的 POSIX 路径）、`rows`、`min_extracted_at`、`max_extracted_at`、`sha256`、`tier="cold"`、`granularity="detail"`）。
+  - `save_manifest` 写 `manifest.json.tmp` → `fsync` → `os.replace` 原子替换；失败清理 tmp 且不碰原文件。
+- **2. 两阶段原子 Parquet(Zstd) 归档（`src/yggdrasil/storage/archiver.py`）**
+  - 纯 Python 入口 `run_storage_archive(data_dir, policy=None, *, dry_run=False, now=None, older_than_days=None, schema_id=None) -> ArchiveReport`。
+  - `cutoff = now - timedelta(days=hot_days)`（`policy.resolve(schema_id=sid).hot_days`，`older_than_days` 可覆盖，含 `0`），严格筛选 `extracted_at < cutoff`。
+  - `ranking.item` / `ranking.intraday` 提升 `board/rank(int64)/title/url/metric_name/metric_value(float64)/summary/tags(list<string>)` 为强类型列，其余字段写入 `extra_json`；其他 schema 为 9 个标准元数据列 + `data_json`；`extracted_at` 为 `timestamp[us, tz=UTC]`。显式 `pa.schema` 保证全 None 列类型稳定。
+  - 写前按 `(site_id, board, entity_key, extracted_at)`（无 `board` 按 `(site_id, entity_key, extracted_at)`，附 `record_id` 平局键）排序；按 `lake/records/schema_id=<sid>/year=<YYYY>/month=<MM>/part-<batch_id>.parquet` 分区，`compression="zstd"`。
+  - 实体名片：按 `(site_id, schema_id, entity_key)` 去重合并 `lake/entities/schema_id=<sid>/site_id=<site_id>/entities.parquet`（`title/url/summary/tags` 取较新观测侧且支持 None 回退，累计 `first_seen_at`/`last_seen_at`）。
+  - 三阶段崩溃安全顺序：① 写 `.tmp` → `pq.read_table` 回读校验行数 → `os.replace` 重命名 + 名片原子更新 → ② 原子 `save_manifest` 提交批次与水位线 → ③ 单事务分批 `IN (...)` 按精确 `record_id` 删 `records`（绝不碰 `entity_latest`）→ `PRAGMA incremental_vacuum` + `wal_checkpoint(TRUNCATE)`。前两阶段任何异常均不删热行、不改旧 `manifest.json`。
+- **3. 多分辨率降采样（`src/yggdrasil/storage/rollup.py`）**
+  - 纯 Python 入口 `run_storage_rollup(data_dir, policy=None, *, dry_run=False, now=None, schema_id=None) -> RollupReport`。
+  - `daily_lossless`（如 `ranking.item`）：冷明细不动，全量重建 `lake/rollups/schema_id=<sid>/granularity=monthly/year=<YYYY>.parquet`（分组 `(site_id, board, entity_key, month)`，含 `min/max/avg_rank`、`min/max/avg/first/last_metric`、`days_seen`、`sample_count`）。
+  - `high_freq_decay`（如 `ranking.intraday`、`metric.tick`）：对 `warm_days`（默认 90）之前的**完整 UTC 自然日**生成 `granularity=daily/year=<YYYY>.parquet`（`min/max/avg/first/last_metric`、`sample_count`；`metric.tick` 自动从 `data_json` 提取 `metric_value`），先写并回读校验桶 `sample_count` 一致后才重写/删除被折叠明细文件，最后原子更新 `manifest.json`（移除/更新明细批次、登记 `rollups`）。跨水位线的非完整日保护保留在明细中。
+  - 汇总口径：聚合忽略 None；`first_metric`/`last_metric` 取按 `(extracted_at, record_id)` 排序的首/末个非 None `metric_value`；`days_seen` 为不同 UTC 日数；`sample_count` 为桶内明细总行数。
+  - `text_archive` 直接记入 `report.skipped_schemas` 跳过，绝不对文本求均值。
+- **4. CLI、`storage stats` 与轻量化红线**
+  - `cli.py` 新增 `ygg storage archive [--dry-run] [--older-than-days N] [--schema SID]` 与 `ygg storage rollup [--dry-run] [--schema SID]`（函数内延迟导入引擎，捕获异常友好输出并退出码 1）。
+  - `gc.py` `StorageStats` 新增可选 `lake_info`（有 `lake/manifest.json` 时填充各 schema 水位线、批次数/行数、实体名片与汇总文件数及字节数）；`storage stats` 在存在 manifest 时打印 `lake cold archive:` 段。
+  - `storage/__init__.py`、`record_store.py`、`artifact_store.py`、`_dispatch.py` 零改动；`pyarrow` 仅在 `_require_pyarrow()` 函数内延迟导入，未装时抛含 `python -m pip install -e ".[lake]"` 的 `RuntimeError`。
+- **5. 文档与测试**
+  - 新增 `docs/LAKE_CONTRACT.md`（119 行 ≤120）：目录树、`manifest.json` 示例与不变量（Mimir 必须按清单批次枚举文件、禁止 glob 未提交孤儿文件）、DuckDB + SQLite FTS5 冷热拼接伪代码（`< W` vs `>= W`）、4 类 Parquet 精确列名与类型、汇总口径及 `high_freq_decay` 衰减后明细覆盖区间说明。
+  - 新增 `tests/storage/test_archiver.py`、`tests/storage/test_rollup.py`、`tests/runtime/test_storage_archive_cli.py`：端到端类型/Zstd 压缩/排序/名片合并/水位线推进/`entity_latest` 保留与 Watch 差分不误报、通用 schema 排序与过滤、parquet 写失败与 `os.replace` manifest 失败真实崩溃注入、月度手算黄金值（含 None 与跨月）、high_freq 降采样清理（含跨日保护、`metric.tick` data_json 提取）、text_archive 跳过、dry-run 零副作用、子进程+AST 双重轻量导入守卫、模拟缺 `pyarrow` 的函数与 CLI 友好报错、CLI 全链路。
+- **环境变动与验证（Conda env `Yggdrasil`，Python 3.11）**
+  - 环境中原先只有 `zstandard 0.26.0` 未装 `pyarrow`，已通过 `python -m pip install "pyarrow>=15.0"` 安装 `pyarrow 27.0.0`（`pyproject.toml` 的 `[lake]`/`[all]` 定义未变）。
+  - `ruff check src sites tests` → **All checks passed!**
+  - `pytest -q`（工作区内 TEMP/`--basetemp` 规避系统 Temp ACL 限制）→ **312 passed in ~34.6s**（含 AST 审计与 `ygg-export` 黑盒冒烟）。
+  - CLI 冒烟：对真实 `.ygg_data` 数据库副本执行 `storage stats`、`archive --dry-run`、`archive --older-than-days 0`（156 行归档为 1 批次，4 个名片文件共 127 张实体卡）、`rollup`（1 个月度文件 127 行）及归档后 `storage stats` 均正常；真实 `.ygg_data` 未触碰。
+- Scope respected：`sites/` 零改动；`contracts/`、`capabilities/`、`exporter/`、`testing.py` 未改；`storage/__init__.py`/`record_store.py`/`artifact_store.py`/`_dispatch.py` 未改；未执行 Git 提交。
 
 ## Slice 9A Completion Record（存储生命周期地基 + Zstd 透明压缩 + 空间治理 + 迁机规范）
 - **1. 依赖分组标准化、environment.yml 与迁机文档**

@@ -51,12 +51,17 @@ ygg schedule run --once                    # 定时发条派单（无状态，�
 ygg run --worker graph --max-tasks 50      # 跑一个 worker（watch | graph | media）
 ygg run --worker watch -c 4                # 4 线程并发跑 watch（--concurrency 4）
 ygg status                                 # 查看任务统计、记录数、最近事件
-ygg storage stats                          # 查看 db/lake/artifacts/media 四层占用、表行数与分布
+ygg storage stats                          # 查看 db/lake/artifacts/media 四层占用、表行数与冷湖水位线
 ygg storage gc --dry-run                   # 预演存储回收（不删任何文件或行）
 ygg storage gc                             # 执行快照分级 TTL/配额淘汰、超期成功任务与事件清理及 vacuum
+ygg storage archive --dry-run              # 预演冷层归档（按策略 hot_days 筛选超期 records）
+ygg storage archive [--older-than-days N] [--schema SID]   # 两阶段原子归档为 Zstd Parquet + 实体名片表
+ygg storage rollup [--dry-run] [--schema SID]              # 冷层降采样：月汇总 / 高频衰减日汇总并清理超期明细
 ```
 
 快照留存分级：`normal`（默认，14 天 TTL）与 `diagnostic`（60 天 TTL）。当 Watch 任务执行异常或成功但解析为 0 条记录时，关联原始快照会自动升级为 `diagnostic` 保留排错现场；快照配额硬顶默认 5 GB，超限时仅按最旧优先淘汰 `normal` 快照。`RecordStore` 内置永久轻量锚点表 `entity_latest`（老库自动回填），热层 `records` 行清理归档后 Watch 差分仍不会把老条目误判为首次出现。
+
+冷层数据湖（需 `[lake]` 组的 `pyarrow`）：`ygg storage archive` 将 `extracted_at < now - hot_days` 的热库记录先写 `.tmp` 回读校验、原子重命名为 `lake/records/schema_id=<sid>/year=<YYYY>/month=<MM>/part-*.parquet`（Zstd，`ranking.item`/`ranking.intraday` 强类型提升列并预排序），同步去重合并 `lake/entities/.../entities.parquet` 静态名片，再原子更新 `lake/manifest.json` 水位线与批次清单，最后才按精确 `record_id` 集合删除热库行（`entity_latest` 永不删除）并 `incremental_vacuum`；任一步失败热库旧行与旧 `manifest.json` 均不受影响。`ygg storage rollup` 对 `daily_lossless` 保留全部冷明细只生成月汇总，对 `high_freq_decay` 将超过 `warm_days`（默认 90 天）的完整自然日聚合为日汇总并清理已折叠明细，对 `text_archive` 跳过数值聚合。下游只读引擎 Mimir 按“`extracted_at < archived_before_utc` 扫清单内 Parquet、`>= archived_before_utc` 扫 SQLite”零遗漏零重复拼接，契约详见 **`docs/LAKE_CONTRACT.md`**。
 
 全局选项：`--data-dir`（env `YGG_DATA_DIR`，默认 `./.ygg_data`）、`--sites-dir`（默认 `./sites`）。
 

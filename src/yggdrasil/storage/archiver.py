@@ -1,0 +1,601 @@
+"""Two-phase atomic cold-layer Parquet (Zstd) archiver.
+
+Pure Python API (no Typer dependency): :func:`run_storage_archive`.
+
+Crash-safety & zero-gap ordering:
+1. Write each ``*.parquet.tmp``, read it back to verify row count, then
+   ``os.replace`` it to its final Hive partition path. Entity static cards are
+   deduplicated/merged into ``entities.parquet`` atomically as well.
+2. Atomically update ``lake/manifest.json`` (batches + monotonic
+   ``archived_before_utc`` watermark).
+3. ONLY AFTER steps 1 and 2 succeed, delete the exact archived ``record_id``
+   set from SQLite ``records`` (never touching ``entity_latest``) and run
+   ``PRAGMA incremental_vacuum``.
+
+If any write/rename/manifest step raises, no hot rows are deleted and the prior
+``manifest.json`` is left byte-for-byte intact. Unreferenced Parquet files from
+an interrupted run are ignored by readers because ``manifest.json`` batches are
+the authoritative file list.
+
+``pyarrow`` is imported lazily inside functions ONLY — importing this module,
+``storage/__init__.py`` or ``record_store`` never requires ``[lake]``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sqlite3
+import uuid
+from collections import defaultdict
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from yggdrasil.storage.manifest import (
+    advance_watermark,
+    append_batch,
+    lake_root,
+    load_manifest,
+    save_manifest,
+)
+from yggdrasil.storage.policy import StoragePolicy
+
+PROMOTED_SCHEMA_IDS = frozenset({"ranking.item", "ranking.intraday"})
+PROMOTED_DATA_KEYS = (
+    "board",
+    "rank",
+    "title",
+    "url",
+    "metric_name",
+    "metric_value",
+    "summary",
+    "tags",
+)
+LAKE_TIER_COLD = "cold"
+GRANULARITY_DETAIL = "detail"
+
+
+def _require_pyarrow() -> tuple[Any, Any]:
+    """Import ``pyarrow`` lazily or raise a friendly ``[lake]`` install error."""
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise RuntimeError(
+            "Cold-layer archive/rollup requires pyarrow from the [lake] extra. "
+            'Install it first: python -m pip install -e ".[lake]"'
+        ) from exc
+    return pa, pq
+
+
+def _to_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return datetime.now(UTC)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def records_db_path(data_dir: str | Path) -> Path | None:
+    """Locate ``records.db`` in root or ``db/`` subdirectory."""
+    root = Path(data_dir)
+    for candidate in (root / "records.db", root / "db" / "records.db"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _connect_sqlite(db_path: Path, *, readonly: bool) -> sqlite3.Connection:
+    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout = 15000;")
+    if readonly:
+        conn.execute("PRAGMA query_only = ON;")
+    else:
+        conn.execute("PRAGMA journal_mode = WAL;")
+    return conn
+
+
+def _has_table(conn: sqlite3.Connection, table: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1;",
+        (table,),
+    ).fetchone()
+    return row is not None
+
+
+def _to_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return float(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value)
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_str(value: Any) -> str | None:
+    return None if value is None else str(value)
+
+
+def _to_tags(value: Any) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value]
+    return [str(value)] if str(value) else []
+
+
+def _extra_json(data: dict[str, Any]) -> str:
+    extra = {k: v for k, v in data.items() if k not in PROMOTED_DATA_KEYS}
+    return json.dumps(extra, ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _sort_key(row: dict[str, Any], has_board: bool) -> tuple[Any, ...]:
+    ts = row["_dt"]
+    if has_board:
+        board = row["data"].get("board")
+        return (row["site_id"], "" if board is None else str(board), row["entity_key"], ts, row["record_id"])
+    return (row["site_id"], row["entity_key"], ts, row["record_id"])
+
+
+def record_table_schema(pa: Any, promoted: bool) -> Any:
+    """Explicit Arrow schema for archived record detail tables."""
+    meta = [
+        pa.field("record_id", pa.string(), nullable=False),
+        pa.field("site_id", pa.string(), nullable=False),
+        pa.field("task_id", pa.string()),
+        pa.field("artifact_id", pa.string()),
+        pa.field("schema_id", pa.string(), nullable=False),
+        pa.field("schema_version", pa.string()),
+        pa.field("entity_key", pa.string(), nullable=False),
+        pa.field("content_hash", pa.string()),
+        pa.field("extracted_at", pa.timestamp("us", tz="UTC"), nullable=False),
+    ]
+    if promoted:
+        meta.extend(
+            [
+                pa.field("board", pa.string()),
+                pa.field("rank", pa.int64()),
+                pa.field("title", pa.string()),
+                pa.field("url", pa.string()),
+                pa.field("metric_name", pa.string()),
+                pa.field("metric_value", pa.float64()),
+                pa.field("summary", pa.string()),
+                pa.field("tags", pa.list_(pa.string())),
+                pa.field("extra_json", pa.string()),
+            ]
+        )
+    else:
+        meta.append(pa.field("data_json", pa.string(), nullable=False))
+    return pa.schema(meta)
+
+
+def entities_table_schema(pa: Any) -> Any:
+    """Explicit Arrow schema for static entity card tables."""
+    return pa.schema(
+        [
+            pa.field("site_id", pa.string(), nullable=False),
+            pa.field("schema_id", pa.string(), nullable=False),
+            pa.field("entity_key", pa.string(), nullable=False),
+            pa.field("title", pa.string()),
+            pa.field("url", pa.string()),
+            pa.field("summary", pa.string()),
+            pa.field("tags", pa.list_(pa.string())),
+            pa.field("first_seen_at", pa.timestamp("us", tz="UTC"), nullable=False),
+            pa.field("last_seen_at", pa.timestamp("us", tz="UTC"), nullable=False),
+        ]
+    )
+
+
+def write_parquet_atomic(
+    target: Path,
+    table: Any,
+    *,
+    pq: Any,
+    expected_rows: int,
+) -> tuple[str, int]:
+    """Write ``.parquet.tmp`` -> verify read-back row count -> atomic ``os.replace``.
+
+    Returns ``(sha256_hex, byte_size)`` of the committed Parquet file. On any
+    failure the temporary file is removed and ``target`` (if pre-existing) is
+    never partially overwritten.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(target.name + ".tmp")
+    try:
+        pq.write_table(table, str(tmp_path), compression="zstd")
+        verify_table = pq.read_table(str(tmp_path))
+        if verify_table.num_rows != expected_rows:
+            raise RuntimeError(
+                f"Parquet row-count verification failed for {target}: "
+                f"expected {expected_rows}, read back {verify_table.num_rows}"
+            )
+        del verify_table
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    return digest, target.stat().st_size
+
+
+def build_record_table(rows: list[dict[str, Any]], *, promoted: bool, pa: Any) -> Any:
+    """Convert parsed SQLite row dicts into a sorted, strongly typed Arrow table."""
+    rows = sorted(rows, key=lambda r: _sort_key(r, promoted))
+    cols: dict[str, list[Any]] = {
+        name: []
+        for name in (
+            "record_id", "site_id", "task_id", "artifact_id", "schema_id",
+            "schema_version", "entity_key", "content_hash", "extracted_at",
+        )
+    }
+    extra_cols: dict[str, list[Any]] = {}
+    if promoted:
+        for key in PROMOTED_DATA_KEYS:
+            extra_cols[key] = []
+        extra_cols["extra_json"] = []
+    else:
+        extra_cols["data_json"] = []
+
+    for r in rows:
+        cols["record_id"].append(r["record_id"])
+        cols["site_id"].append(r["site_id"])
+        cols["task_id"].append(r["task_id"])
+        cols["artifact_id"].append(r["artifact_id"])
+        cols["schema_id"].append(r["schema_id"])
+        cols["schema_version"].append(r["schema_version"])
+        cols["entity_key"].append(r["entity_key"])
+        cols["content_hash"].append(r["content_hash"])
+        cols["extracted_at"].append(r["_dt"])
+        data = r["data"]
+        if promoted:
+            extra_cols["board"].append(_to_str(data.get("board")))
+            extra_cols["rank"].append(_to_int(data.get("rank")))
+            extra_cols["title"].append(_to_str(data.get("title")))
+            extra_cols["url"].append(_to_str(data.get("url")))
+            extra_cols["metric_name"].append(_to_str(data.get("metric_name")))
+            extra_cols["metric_value"].append(_to_float(data.get("metric_value")))
+            extra_cols["summary"].append(_to_str(data.get("summary")))
+            extra_cols["tags"].append(_to_tags(data.get("tags")))
+            extra_cols["extra_json"].append(_extra_json(data))
+        else:
+            extra_cols["data_json"].append(
+                json.dumps(data, ensure_ascii=False, sort_keys=True, default=str)
+            )
+
+    cols.update(extra_cols)
+    schema = record_table_schema(pa, promoted)
+    return pa.Table.from_pydict(cols, schema=schema)
+
+
+def _entity_card_from_row(row: dict[str, Any]) -> dict[str, Any]:
+    data = row["data"]
+    return {
+        "site_id": row["site_id"],
+        "schema_id": row["schema_id"],
+        "entity_key": row["entity_key"],
+        "title": _to_str(data.get("title")),
+        "url": _to_str(data.get("url")),
+        "summary": _to_str(data.get("summary")),
+        "tags": _to_tags(data.get("tags")),
+        "first_seen_at": row["_dt"],
+        "last_seen_at": row["_dt"],
+        "_latest_dt": row["_dt"],
+        "_latest_rid": row["record_id"],
+    }
+
+
+def _merge_card(existing: dict[str, Any] | None, incoming: dict[str, Any]) -> dict[str, Any]:
+    if existing is None:
+        return dict(incoming)
+    inc_newer = (incoming["_latest_dt"], incoming["_latest_rid"]) >= (
+        existing["_latest_dt"], existing["_latest_rid"]
+    )
+    primary, fallback = (incoming, existing) if inc_newer else (existing, incoming)
+    merged = dict(primary)
+    for field_name in ("title", "url", "summary", "tags"):
+        if merged.get(field_name) is None:
+            merged[field_name] = fallback.get(field_name)
+    merged["first_seen_at"] = min(existing["first_seen_at"], incoming["first_seen_at"])
+    merged["last_seen_at"] = max(existing["last_seen_at"], incoming["last_seen_at"])
+    return merged
+
+
+def update_entity_cards(
+    root: Path,
+    rows: list[dict[str, Any]],
+    *,
+    pa: Any,
+    pq: Any,
+) -> tuple[list[str], int]:
+    """Upsert deduplicated static entity cards per ``(schema_id, site_id)``.
+
+    Returns ``(written_relative_paths, total_cards_in_written_files)``.
+    """
+    grouped: dict[tuple[str, str], dict[tuple[str, str, str], dict[str, Any]]] = defaultdict(dict)
+    for row in rows:
+        key = (row["site_id"], row["schema_id"], row["entity_key"])
+        bucket = grouped[(row["schema_id"], row["site_id"])]
+        card = _entity_card_from_row(row)
+        bucket[key] = _merge_card(bucket.get(key), card)
+
+    written_paths: list[str] = []
+    total_cards = 0
+    for (schema_id, site_id), cards_map in sorted(grouped.items()):
+        target = (
+            lake_root(root)
+            / "entities"
+            / f"schema_id={schema_id}"
+            / f"site_id={site_id}"
+            / "entities.parquet"
+        )
+        merged_cards: dict[tuple[str, str, str], dict[str, Any]] = {}
+        if target.is_file():
+            for old in pq.read_table(str(target)).to_pylist():
+                fdt = _to_utc(old["first_seen_at"])
+                ldt = _to_utc(old["last_seen_at"])
+                old_card = {
+                    **old,
+                    "first_seen_at": fdt,
+                    "last_seen_at": ldt,
+                    "_latest_dt": ldt,
+                    "_latest_rid": "",
+                }
+                merged_cards[(old["site_id"], old["schema_id"], old["entity_key"])] = old_card
+        for key, card in cards_map.items():
+            merged_cards[key] = _merge_card(merged_cards.get(key), card)
+
+        ordered = sorted(
+            merged_cards.values(),
+            key=lambda c: (c["site_id"], c["entity_key"]),
+        )
+        cols = {
+            name: [c[name] for c in ordered]
+            for name in (
+                "site_id", "schema_id", "entity_key", "title", "url",
+                "summary", "tags", "first_seen_at", "last_seen_at",
+            )
+        }
+        table = pa.Table.from_pydict(cols, schema=entities_table_schema(pa))
+        write_parquet_atomic(target, table, pq=pq, expected_rows=len(ordered))
+        written_paths.append(target.relative_to(root).as_posix())
+        total_cards += len(ordered)
+    return written_paths, total_cards
+
+
+def _delete_hot_record_ids(db_path: Path, record_ids: list[str]) -> int:
+    if not record_ids:
+        return 0
+    deleted = 0
+    conn = _connect_sqlite(db_path, readonly=False)
+    try:
+        cur = conn.cursor()
+        cur.execute("BEGIN IMMEDIATE;")
+        try:
+            for start in range(0, len(record_ids), 500):
+                chunk = record_ids[start : start + 500]
+                placeholders = ",".join("?" for _ in chunk)
+                cur.execute(
+                    f"DELETE FROM records WHERE record_id IN ({placeholders});",
+                    chunk,
+                )
+                deleted += max(cur.rowcount, 0)
+            cur.execute("COMMIT;")
+        except Exception:
+            cur.execute("ROLLBACK;")
+            raise
+        cur.close()
+        conn.execute("PRAGMA incremental_vacuum;")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+    finally:
+        conn.close()
+    return deleted
+
+
+@dataclass
+class ArchiveReport:
+    """Summary of an archive run (or dry-run preview)."""
+
+    dry_run: bool = False
+    cutoff_by_schema: dict[str, str] = field(default_factory=dict)
+    rows_by_schema: dict[str, int] = field(default_factory=dict)
+    batches_written: int = 0
+    rows_archived: int = 0
+    hot_rows_deleted: int = 0
+    entity_files_updated: int = 0
+    entity_cards: int = 0
+    parquet_bytes_written: int = 0
+    detail_paths: list[str] = field(default_factory=list)
+    entity_paths: list[str] = field(default_factory=list)
+    manifest_updated: bool = False
+    vacuum_error: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def run_storage_archive(
+    data_dir: str | Path,
+    policy: StoragePolicy | None = None,
+    *,
+    dry_run: bool = False,
+    now: datetime | None = None,
+    older_than_days: int | None = None,
+    schema_id: str | None = None,
+) -> ArchiveReport:
+    """Archive hot ``records`` rows with ``extracted_at < cutoff`` into Parquet.
+
+    ``cutoff = now - timedelta(days=hot_days)`` resolved per ``schema_id`` from
+    ``policy.resolve(schema_id=...)`` unless ``older_than_days`` overrides it.
+    """
+    pa, pq = _require_pyarrow()
+    root = Path(data_dir)
+    pol = policy or StoragePolicy()
+    ts = _to_utc(now)
+    report = ArchiveReport(dry_run=dry_run)
+
+    db_path = records_db_path(root)
+    if db_path is None:
+        return report
+
+    conn = _connect_sqlite(db_path, readonly=dry_run)
+    try:
+        if not _has_table(conn, "records"):
+            return report
+        if schema_id is not None:
+            schema_ids = [schema_id]
+        else:
+            schema_ids = [
+                str(r[0])
+                for r in conn.execute(
+                    "SELECT DISTINCT schema_id FROM records ORDER BY schema_id;"
+                ).fetchall()
+            ]
+
+        selected: dict[str, tuple[datetime, str, list[dict[str, Any]]]] = {}
+        for sid in schema_ids:
+            ret_pol = pol.resolve(schema_id=sid)
+            days = older_than_days if older_than_days is not None else ret_pol.hot_days
+            cutoff_dt = ts - timedelta(days=days)
+            cutoff_iso = cutoff_dt.isoformat()
+            report.cutoff_by_schema[sid] = cutoff_iso
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT record_id, site_id, task_id, artifact_id, schema_id, "
+                "schema_version, entity_key, content_hash, data, extracted_at "
+                "FROM records WHERE schema_id = ? AND extracted_at < ? "
+                "ORDER BY extracted_at ASC, record_id ASC;",
+                (sid, cutoff_iso),
+            )
+            rows: list[dict[str, Any]] = []
+            for r in cur.fetchall():
+                dt = _to_utc(datetime.fromisoformat(str(r["extracted_at"])))
+                rows.append(
+                    {
+                        "record_id": r["record_id"],
+                        "site_id": r["site_id"],
+                        "task_id": r["task_id"],
+                        "artifact_id": r["artifact_id"],
+                        "schema_id": r["schema_id"],
+                        "schema_version": r["schema_version"],
+                        "entity_key": r["entity_key"],
+                        "content_hash": r["content_hash"],
+                        "data": json.loads(r["data"]),
+                        "_dt": dt,
+                    }
+                )
+            cur.close()
+            report.rows_by_schema[sid] = len(rows)
+            report.rows_archived += len(rows)
+            if rows:
+                selected[sid] = (cutoff_dt, cutoff_iso, rows)
+    finally:
+        conn.close()
+
+    if not selected:
+        return report
+
+    if dry_run:
+        entity_keys = {
+            (r["site_id"], sid, r["entity_key"])
+            for sid, (_, _, rows) in selected.items()
+            for r in rows
+        }
+        report.entity_cards = len(entity_keys)
+        report.detail_paths = sorted(
+            (
+                f"lake/records/schema_id={sid}/year={ym[0]:04d}/month={ym[1]:02d}/"
+                f"part-<batch_id>.parquet"
+            )
+            for sid, (_, _, rows) in selected.items()
+            for ym in {(r["_dt"].year, r["_dt"].month) for r in rows}
+        )
+        report.batches_written = len(report.detail_paths)
+        return report
+
+    # ---- Stage 1: write + verify + atomically rename all Parquet files ----
+    batch_id = ts.strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
+    detail_entries: dict[str, list[dict[str, Any]]] = {}
+    all_rows: list[dict[str, Any]] = []
+
+    for sid, (_, cutoff_iso, rows) in sorted(selected.items()):
+        promoted = sid in PROMOTED_SCHEMA_IDS
+        by_month: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            by_month[(row["_dt"].year, row["_dt"].month)].append(row)
+        entries: list[dict[str, Any]] = []
+        for (year, month), part_rows in sorted(by_month.items()):
+            target = (
+                lake_root(root)
+                / "records"
+                / f"schema_id={sid}"
+                / f"year={year:04d}"
+                / f"month={month:02d}"
+                / f"part-{batch_id}.parquet"
+            )
+            table = build_record_table(part_rows, promoted=promoted, pa=pa)
+            digest, size = write_parquet_atomic(
+                target, table, pq=pq, expected_rows=len(part_rows)
+            )
+            rel_path = target.relative_to(root).as_posix()
+            times = [r["_dt"] for r in part_rows]
+            entries.append(
+                {
+                    "batch_id": batch_id,
+                    "path": rel_path,
+                    "rows": len(part_rows),
+                    "min_extracted_at": min(times).isoformat(),
+                    "max_extracted_at": max(times).isoformat(),
+                    "sha256": digest,
+                    "tier": LAKE_TIER_COLD,
+                    "granularity": GRANULARITY_DETAIL,
+                }
+            )
+            report.detail_paths.append(rel_path)
+            report.parquet_bytes_written += size
+        detail_entries[sid] = entries
+        all_rows.extend(rows)
+        report.batches_written += len(entries)
+
+    entity_paths, entity_cards = update_entity_cards(root, all_rows, pa=pa, pq=pq)
+    report.entity_paths = entity_paths
+    report.entity_files_updated = len(entity_paths)
+    report.entity_cards = entity_cards
+
+    # ---- Stage 2: atomically update manifest.json batches + watermarks ----
+    manifest = load_manifest(root)
+    for sid, entries in sorted(detail_entries.items()):
+        _, cutoff_iso, _ = selected[sid]
+        advance_watermark(manifest, sid, cutoff_iso)
+        for entry in entries:
+            append_batch(manifest, sid, entry)
+    save_manifest(root, manifest, now_iso=ts.isoformat())
+    report.manifest_updated = True
+
+    # ---- Stage 3: delete ONLY exact archived record_ids from hot SQLite ----
+    record_ids = [row["record_id"] for row in all_rows]
+    report.hot_rows_deleted = _delete_hot_record_ids(db_path, record_ids)
+
+    return report

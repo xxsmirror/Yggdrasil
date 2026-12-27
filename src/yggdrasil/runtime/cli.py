@@ -505,6 +505,111 @@ def storage_stats() -> None:
         f"diagnostic={art.by_retention.get('diagnostic', 0)}"
     )
 
+    if report.lake_info:
+        info = report.lake_info
+        typer.echo("lake cold archive:")
+        watermarks = info.get("watermarks") or {}
+        if watermarks:
+            for sid, wm in sorted(watermarks.items()):
+                typer.echo(f"  watermark {sid}: archived_before_utc={wm}")
+        else:
+            typer.echo("  watermark: (none)")
+        typer.echo(
+            f"  batches: {info['batch_count']} (archived rows={info['batch_rows']})"
+        )
+        typer.echo(
+            f"  entities cards: files={info['entity_files']} "
+            f"size={format_bytes(info['entity_bytes'])}"
+        )
+        typer.echo(
+            f"  rollups: files={info['rollup_files']} "
+            f"size={format_bytes(info['rollup_bytes'])}"
+        )
+
+
+@storage_app.command("archive")
+def storage_archive(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview archive without writing Parquet or deleting rows."
+    ),
+    older_than_days: int | None = typer.Option(
+        None, "--older-than-days", min=0, help="Override policy hot_days cutoff."
+    ),
+    schema: str | None = typer.Option(
+        None, "--schema", help="Only archive this schema_id."
+    ),
+) -> None:
+    """Two-phase atomic archive of hot records into Parquet (Zstd) + entity cards."""
+    from yggdrasil.storage.archiver import run_storage_archive
+
+    try:
+        report = run_storage_archive(
+            _state["data_dir"],
+            StoragePolicy(),
+            dry_run=dry_run,
+            older_than_days=older_than_days,
+            schema_id=schema,
+        )
+    except Exception as exc:
+        typer.echo(f"storage archive failed: {exc}")
+        raise typer.Exit(code=1) from exc
+
+    mode = "dry-run (nothing written/deleted)" if dry_run else "completed"
+    typer.echo(f"storage archive {mode}:")
+    for sid, cutoff in sorted(report.cutoff_by_schema.items()):
+        typer.echo(
+            f"  {sid}: cutoff={cutoff} rows={report.rows_by_schema.get(sid, 0)}"
+        )
+    typer.echo(
+        f"  batches={report.batches_written} rows_archived={report.rows_archived} "
+        f"hot_rows_deleted={report.hot_rows_deleted}"
+    )
+    typer.echo(
+        f"  entity files updated={report.entity_files_updated} "
+        f"cards={report.entity_cards} parquet written={format_bytes(report.parquet_bytes_written)}"
+    )
+    typer.echo(f"  manifest_updated={report.manifest_updated}")
+
+
+@storage_app.command("rollup")
+def storage_rollup(
+    dry_run: bool = typer.Option(
+        False, "--dry-run", help="Preview rollup without writing or pruning Parquet."
+    ),
+    schema: str | None = typer.Option(
+        None, "--schema", help="Only roll up this schema_id."
+    ),
+) -> None:
+    """Roll up cold lake detail into monthly / daily summary Parquet tables."""
+    from yggdrasil.storage.rollup import run_storage_rollup
+
+    try:
+        report = run_storage_rollup(
+            _state["data_dir"],
+            StoragePolicy(),
+            dry_run=dry_run,
+            schema_id=schema,
+        )
+    except Exception as exc:
+        typer.echo(f"storage rollup failed: {exc}")
+        raise typer.Exit(code=1) from exc
+
+    mode = "dry-run (nothing written/pruned)" if dry_run else "completed"
+    typer.echo(f"storage rollup {mode}:")
+    typer.echo(
+        f"  monthly files={report.monthly_rollups_written} rows={report.monthly_rows}; "
+        f"daily files={report.daily_rollups_written} rows={report.daily_rows}"
+    )
+    typer.echo(
+        f"  detail pruned rows={report.detail_rows_pruned} "
+        f"(deleted_files={report.detail_files_deleted}, "
+        f"rewritten_files={report.detail_files_rewritten})"
+    )
+    if report.skipped_schemas:
+        for sid, reason in sorted(report.skipped_schemas.items()):
+            typer.echo(f"  skipped {sid}: {reason}")
+    typer.echo(f"  manifest_updated={report.manifest_updated}")
+
 
 @storage_app.command("gc")
 def storage_gc(

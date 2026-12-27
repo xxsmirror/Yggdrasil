@@ -25,6 +25,7 @@ from yggdrasil.storage.artifact_store import (
     RETENTION_NORMAL,
     ArtifactStore,
 )
+from yggdrasil.storage.manifest import load_manifest, manifest_path
 from yggdrasil.storage.policy import StoragePolicy
 
 LAYERS = ("db", "lake", "artifacts", "media")
@@ -66,6 +67,7 @@ class StorageStats:
 
     data_dir: str
     layers: dict[str, LayerStats] = field(default_factory=dict)
+    lake_info: dict[str, Any] = field(default_factory=dict)
 
     @property
     def total_files(self) -> int:
@@ -191,13 +193,58 @@ def _collect_dir_stats(
             stats.by_retention[cls] = stats.by_retention.get(cls, 0) + 1
 
 
+def _collect_lake_manifest_info(root: Path) -> dict[str, Any]:
+    """Summarize ``lake/manifest.json`` watermarks, batches and sub-layer sizes."""
+    if not manifest_path(root).is_file():
+        return {}
+    manifest = load_manifest(root)
+    watermarks: dict[str, str | None] = {}
+    batch_count = 0
+    batch_rows = 0
+    for schema_id, entry in sorted((manifest.get("watermarks") or {}).items()):
+        watermarks[str(schema_id)] = entry.get("archived_before_utc")
+        batches = entry.get("batches") or []
+        batch_count += len(batches)
+        batch_rows += sum(int(b.get("rows") or 0) for b in batches)
+
+    entity_files = 0
+    entity_bytes = 0
+    entities_dir = root / "lake" / "entities"
+    if entities_dir.is_dir():
+        for p in entities_dir.rglob("*.parquet"):
+            if p.is_file():
+                entity_files += 1
+                entity_bytes += p.stat().st_size
+
+    rollup_files = 0
+    rollup_bytes = 0
+    rollups_dir = root / "lake" / "rollups"
+    if rollups_dir.is_dir():
+        for p in rollups_dir.rglob("*.parquet"):
+            if p.is_file():
+                rollup_files += 1
+                rollup_bytes += p.stat().st_size
+
+    return {
+        "manifest_exists": True,
+        "watermarks": watermarks,
+        "batch_count": batch_count,
+        "batch_rows": batch_rows,
+        "entity_files": entity_files,
+        "entity_bytes": entity_bytes,
+        "rollup_files": rollup_files,
+        "rollup_bytes": rollup_bytes,
+    }
+
+
 def collect_storage_stats(data_dir: str | Path) -> StorageStats:
     """Collect read-only usage stats for ``db``, ``lake``, ``artifacts``, ``media``.
 
     Recognizes both root-level SQLite DBs (``<data_dir>/tasks.db`` etc.) and a
     ``<data_dir>/db/`` folder. ``by_site`` / ``by_schema`` on the ``db`` layer
     report ``records`` row distribution; on ``artifacts`` they report snapshot
-    file distribution by top-level ``site_id`` folder.
+    file distribution by top-level ``site_id`` folder. When ``lake/manifest.json``
+    exists, ``lake_info`` exposes cold watermarks, batch counts and entity/rollup sizes.
     """
     root = Path(data_dir)
     store = ArtifactStore(root / "artifacts")
@@ -209,7 +256,11 @@ def collect_storage_stats(data_dir: str | Path) -> StorageStats:
         else:
             _collect_dir_stats(root, layer, ls, store)
         layers[layer] = ls
-    return StorageStats(data_dir=str(root), layers=layers)
+    return StorageStats(
+        data_dir=str(root),
+        layers=layers,
+        lake_info=_collect_lake_manifest_info(root),
+    )
 
 
 @dataclass
