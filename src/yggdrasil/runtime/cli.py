@@ -14,6 +14,7 @@ Global options ``--data-dir`` (env ``YGG_DATA_DIR``, fallback ``./.ygg_data``) a
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from datetime import UTC, datetime
@@ -308,12 +309,29 @@ def enqueue(
     action: str = typer.Option(..., "--action", help="Site-defined action name."),
     url: str | None = typer.Option(None, "--url", help="Target URL."),
     key: str | None = typer.Option(None, "--key", help="Idempotency key."),
+    payload_json: str | None = typer.Option(
+        None,
+        "--payload-json",
+        "--params-json",
+        help='JSON object stored as task.params, e.g. \'{"limit": 5}\'.',
+    ),
     priority: int = typer.Option(50, "--priority", min=0, max=100),
 ) -> None:
     """Enqueue a work order into the task ledger."""
     if worker not in ("watch", "graph", "media"):
         typer.echo(f"invalid worker: {worker}")
         raise typer.Exit(code=1)
+    params: dict[str, Any] = {}
+    if payload_json is not None:
+        try:
+            parsed = json.loads(payload_json)
+        except json.JSONDecodeError as exc:
+            typer.echo(f"invalid --payload-json: {exc}")
+            raise typer.Exit(code=1) from exc
+        if not isinstance(parsed, dict):
+            typer.echo("--payload-json must be a JSON object")
+            raise typer.Exit(code=1)
+        params = parsed
     now = datetime.now(UTC)
     task = Task(
         task_id=uuid.uuid4().hex,
@@ -321,7 +339,7 @@ def enqueue(
         worker_type=worker,  # type: ignore[arg-type]
         action=action,
         target_url=url,
-        params={},
+        params=params,
         idempotency_key=key or f"{site_id}:{worker}:{action}:{url or ''}",
         priority=priority,
         next_run_at=now,
@@ -343,6 +361,7 @@ def enqueue(
 @app.command()
 def run(
     worker: str = typer.Option(..., "--worker", help="watch | graph | media"),
+    site: str | None = typer.Option(None, "--site", help="Only claim tasks for this site_id."),
     once: bool = typer.Option(False, "--once", help="Process a single task then exit."),
     max_tasks: int = typer.Option(1000, "--max-tasks", min=1, help="Stop after N tasks."),
     concurrency: int = typer.Option(
@@ -369,6 +388,7 @@ def run(
             concurrency=concurrency,
             max_tasks=max_tasks,
             once=once,
+            site_id=site,
         )
     finally:
         if had_env and prev_env is not None:

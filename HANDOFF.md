@@ -1,9 +1,22 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 11B：接入首批 2 个长文知识库站点（`learning_scientists` 与 `barbell_medicine`）** — **DONE（代码、离线测试与全量验证全绿，等待用户本机实弹验收；未提交 Git）**。Slice 11A 及此前 Patch v1.3.1 保留为同一未提交工作树。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Patch v1.3.1、Slice 11A 与 Slice 11B 为当前未提交工作树改动。
+- Active Stage: **Slice 11B 实弹验收修复：`crawl` limit 截断语义 + `run_corpus.ps1` payload.limit/站点过滤透传** — **DONE（离线验证全绿，已提交 Slice 11B 基线 `151a13d` 之后的未提交修复；等待用户清空 `.ygg_corpus` 重测后授权提交）**。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Slice 11B 已提交 `151a13d`；当前未提交工作树仅含本次实弹验收修复。
 - Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`（如 `.tmp_pytest`）。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+
+## Slice 11B 实弹验收修复记录（crawl limit 截断 + run_corpus 透传 payload/站点过滤）
+- **1. `crawl` 增量 `limit` 语义（`sites/learning_scientists/crawl.py`、`sites/barbell_medicine/crawl.py`、两份 `_common.py`）**
+  - `GraphWorker` 在执行 full-mode `crawl` 前从 `record_store.list_entity_latest(site_id=..., limit=1_000_000)` 读取当前站点 `entity_latest` 已锚定 `entity_key`，注入**内存态副本** `task.params["existing_entity_keys"]`（不落库、不改写台账原 params）后再交给 connector；`crawl` 用它跳过已入库文章。
+  - 新语义：`limit`（默认 5）表示“本次最多发现并派生 `limit` 篇尚未入库的新文章”；当前页 `articles[offset:offset+limit]` 内跳过 `existing_entity_keys`，每派生一篇 `fetch_article` 计数 `newly_enqueued`，达到 `limit` 立即停止且**不再派生下一页 `crawl`**；仅当本页处理完 `newly_enqueued < limit`（因跳过旧文章或列表耗尽前配额未满）且后面仍有文章时，才派生下一页 `crawl`，`params={"offset": offset+len(page), "limit": limit - newly_enqueued}`，剩余配额 `<=0` 立即终止；continuation 任务 `idempotency_key` 追加 `limit` 与父 `task_id`（避免跨轮同 offset 的 succeeded 任务被错误去重导致无法续爬）。
+- **2. CLI 与脚本透传（`src/yggdrasil/runtime/cli.py`、`storage/task_store.py`、`runtime/runner.py`、三个 Worker、`scripts/run_corpus.ps1`）**
+  - `ygg enqueue` 新增 `--payload-json`（别名 `--params-json`），仅接受 JSON object 并写入 `task.params`；非法 JSON/非 object 退出码 1。实测 `--payload-json '{\"limit\":5}'` 入库 params 为 `{"limit": 5}`。
+  - `ygg run` 新增 `--site <site_id>`：`TaskStore.claim_next` 的过期租约回收与领单查询均支持可选 `site_id` 过滤（默认 `None` 保持原行为），Graph/Watch/Media Worker 与 `run_worker_pool` 透传。
+  - `scripts/run_corpus.ps1` 改为 `enqueue ... --payload-json '{\"limit\":N}'`（PowerShell 5 转义内部双引号），`run` 改为 `--site $Site --max-tasks max(1000, N*2+10)`，确保 `-Limit` 生效且一次排空当前站点的 `crawl + fetch_article` 链，避免跨站/翻页任务积压。
+- **3. 测试与验证**
+  - `learning_scientists` / `barbell_medicine` 单测更新并新增断言：本页凑满 `limit` 篇新文章时**不派生**下一页 `crawl`；跳过 1 篇旧文章时派生下一页并携带扣减后的 `remaining_limit`（含整页全旧保持原配额场景）；`GraphWorker` 端到端验证首轮 `crawl + N`、次轮跳过旧文章翻页只抓新文章、末轮全部命中 `entity_latest` 且零正文 HTTP 请求；另新增 `tests/runtime/test_cli.py::test_enqueue_payload_json_and_run_site_filter` 验证 `--payload-json` 落库与 `--site` 隔离。
+  - `ygg docs sync` 更新 `docs/CLI_REFERENCE.md`（enqueue/run 新选项）；`docs/PLUGIN_API.md` 第 9 节补充 `existing_entity_keys` 注入、limit 截断与 CLI 透传说明；`docs/ARCHITECTURE_MAP.md` 已增量更新。
+  - `ruff check src sites tests` → **All checks passed!**；`ygg docs sync --check` → 两份自动文档均 `[ok]`；全量 `pytest -q` → **391 passed, 1 warning**（新增/更新后较 Slice 11B 基线 390 净增 1 项 CLI 测试；唯一 warning 仍为 Starlette TestClient httpx 上游弃用提示，含 AST 架构审计与 `ygg-export` 黑盒冒烟）。未触碰 7 个榜单插件与 `.ygg_data/`；未执行 `git commit`（等待用户清空 `.ygg_corpus` 重测后授权）。
 
 ## Slice 11B Completion Record（首批 2 个长文知识库站点：`learning_scientists` 与 `barbell_medicine`）
 - **1. 实弹探路结论（Conda `Yggdrasil` + 代理 `http://127.0.0.1:7897`）**

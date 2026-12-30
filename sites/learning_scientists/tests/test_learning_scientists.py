@@ -104,32 +104,52 @@ def test_crawl_limit_batches_and_continuation_cursor() -> None:
         ctx = make_test_context(SITE_ID, sites_dir=SITES_ROOT, transport=fake)
         return connector.run(_task(params=params), ctx).next_tasks
 
+    all_specs = run_crawl({"limit": 100})
+    all_urls = [spec.target_url for spec in all_specs if spec.action == "fetch_article"]
+    assert len(all_urls) == 8
+    assert not any(spec.action == "crawl" for spec in all_specs)
+
+    # Quota filled by new articles in this page: must NOT derive a next crawl page.
     first = run_crawl({"limit": 3})
     fetch_first = [spec for spec in first if spec.action == "fetch_article"]
-    cont_first = [spec for spec in first if spec.action == "crawl"]
-    assert len(fetch_first) == 3
-    assert len(cont_first) == 1
-    assert cont_first[0].params == {"offset": 3, "limit": 3}
-    assert cont_first[0].worker_type == "graph"
-    urls_first = [spec.target_url for spec in fetch_first]
-
-    second = run_crawl({"offset": 3, "limit": 3})
-    fetch_second = [spec for spec in second if spec.action == "fetch_article"]
-    cont_second = [spec for spec in second if spec.action == "crawl"]
-    assert len(fetch_second) == 3
-    assert len(cont_second) == 1 and cont_second[0].params == {"offset": 6, "limit": 3}
-    urls_second = [spec.target_url for spec in fetch_second]
-    assert set(urls_first).isdisjoint(urls_second)
-
-    last = run_crawl({"offset": 6, "limit": 3})
-    fetch_last = [spec for spec in last if spec.action == "fetch_article"]
-    assert len(fetch_last) == 2
-    assert all(spec.action == "fetch_article" for spec in last)
+    assert [spec.target_url for spec in fetch_first] == all_urls[:3]
+    assert not any(spec.action == "crawl" for spec in first)
 
     defaulted = run_crawl({})
     fetch_default = [spec for spec in defaulted if spec.action == "fetch_article"]
     assert len(fetch_default) == 5  # default payload.limit == 5
-    assert any(spec.action == "crawl" and spec.params["offset"] == 5 for spec in defaulted)
+    assert not any(spec.action == "crawl" for spec in defaulted)
+
+    # Skipping already anchored articles frees quota; next page carries remaining quota.
+    existing = [
+        f"learning_scientists:article:{all_urls[0]}",
+        f"learning_scientists:article:{all_urls[1]}",
+    ]
+    skipped = run_crawl({"limit": 3, "existing_entity_keys": existing})
+    fetch_skipped = [spec for spec in skipped if spec.action == "fetch_article"]
+    cont_skipped = [spec for spec in skipped if spec.action == "crawl"]
+    assert [spec.target_url for spec in fetch_skipped] == [all_urls[2]]
+    assert len(cont_skipped) == 1
+    assert cont_skipped[0].params == {"offset": 3, "limit": 2}
+
+    next_page = run_crawl(
+        {"offset": 3, "limit": 2, "existing_entity_keys": existing}
+    )
+    fetch_next = [spec for spec in next_page if spec.action == "fetch_article"]
+    assert [spec.target_url for spec in fetch_next] == all_urls[3:5]
+    assert not any(spec.action == "crawl" for spec in next_page)
+
+    # Entire first page skipped: carry full limit to the next page.
+    all_skipped = run_crawl({"limit": 2, "existing_entity_keys": existing})
+    assert not any(spec.action == "fetch_article" for spec in all_skipped)
+    cont_all = [spec for spec in all_skipped if spec.action == "crawl"]
+    assert len(cont_all) == 1 and cont_all[0].params == {"offset": 2, "limit": 2}
+
+    # Explicit offset still respects the page end and stops when quota is filled.
+    last = run_crawl({"offset": 6, "limit": 3})
+    fetch_last = [spec for spec in last if spec.action == "fetch_article"]
+    assert len(fetch_last) == 2
+    assert all(spec.action == "fetch_article" for spec in last)
 
     repeated = run_crawl({"limit": 3})
     assert [s.idempotency_key for s in repeated if s.action == "fetch_article"] == [
@@ -247,28 +267,40 @@ def test_incremental_resume_skips_already_fetched_articles(tmp_path: Path) -> No
 
     fake = FakeHTTPTransport()
     fake.add(SITEMAP_URL, _sitemap_bytes(), content_type="application/xml")
-    fake.add(SITEMAP_URL, _sitemap_bytes(), content_type="application/xml")
     for url in article_urls:
         fake.add(url, _article_bytes(), content_type="text/html")
 
     first_processed = _run_graph_worker(tmp_path, fake, _task(params={"limit": 4}))
-    assert len(first_processed) == 10  # crawl + 4 articles + continuation crawl + 4 articles
-    assert _record_count(tmp_path) == 8
-    article_calls_before = sum(1 for call in fake.calls if call["url"] in article_urls)
-    assert article_calls_before == 8
+    assert len(first_processed) == 5  # crawl + 4 articles (quota filled, no next page)
+    assert _record_count(tmp_path) == 4
+    article_calls_first = sum(1 for call in fake.calls if call["url"] in article_urls)
+    assert article_calls_first == 4
 
+    # Second run skips the 4 anchored articles, pages once with remaining quota, fetches next 4.
+    fake.add(SITEMAP_URL, _sitemap_bytes(), content_type="application/xml")
     fake.add(SITEMAP_URL, _sitemap_bytes(), content_type="application/xml")
     rerun = _task(params={"limit": 4})
     second_processed = _run_graph_worker(tmp_path, fake, rerun)
-    assert len(second_processed) == 1  # only the discovery task; all article tasks deduped
+    assert len(second_processed) == 6  # crawl + continuation crawl + 4 new articles
+    assert _record_count(tmp_path) == 8
+    article_calls_second = sum(1 for call in fake.calls if call["url"] in article_urls)
+    assert article_calls_second == 8
+
+    # Third run: all 8 anchored; old pages are skipped without any article HTTP request.
+    fake.add(SITEMAP_URL, _sitemap_bytes(), content_type="application/xml")
+    fake.add(SITEMAP_URL, _sitemap_bytes(), content_type="application/xml")
+    rerun_all = _task(params={"limit": 4})
+    third_processed = _run_graph_worker(tmp_path, fake, rerun_all)
+    assert len(third_processed) == 2  # initial crawl + paged crawl, no fetch tasks
     assert _record_count(tmp_path) == 8
     article_calls_after = sum(1 for call in fake.calls if call["url"] in article_urls)
-    assert article_calls_after == article_calls_before
+    assert article_calls_after == article_calls_second
 
     task_store = TaskStore(tmp_path / "tasks.db")
     try:
-        stored = task_store.get_task(rerun.task_id)
-        assert stored is not None and stored.status == "succeeded"
+        for task in (rerun, rerun_all):
+            stored = task_store.get_task(task.task_id)
+            assert stored is not None and stored.status == "succeeded"
     finally:
         task_store.close()
 

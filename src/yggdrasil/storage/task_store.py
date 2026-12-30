@@ -245,25 +245,33 @@ class TaskStore:
         lease_owner: str,
         lease_ttl_seconds: int = 60,
         now: datetime | None = None,
+        site_id: str | None = None,
     ) -> Task | None:
         """Atomically reclaim expired leases and claim one eligible task.
 
         Runs inside a single ``BEGIN IMMEDIATE`` transaction so concurrent
-        callers serialize cleanly (no double-claim, no deadlock).
+        callers serialize cleanly (no double-claim, no deadlock). When
+        ``site_id`` is provided, only tasks for that site are reclaimed/claimed.
         """
         ts = _now_or(now)
         now_iso = _iso(ts)
         cur = self._conn.cursor()
+        site_clause = " AND site_id = ?" if site_id is not None else ""
         try:
             cur.execute("BEGIN IMMEDIATE;")
 
             # Step 1: reclaim expired leases for this worker_type.
+            reclaim_params: list[Any] = [worker_type]
+            if site_id is not None:
+                reclaim_params.append(site_id)
+            reclaim_params.append(now_iso)
             cur.execute(
                 "SELECT task_id, attempt, max_attempts FROM tasks "
-                "WHERE worker_type = ? AND status = 'leased' "
+                "WHERE worker_type = ?"
+                f"{site_clause} AND status = 'leased' "
                 "AND lease_expires_at IS NOT NULL "
                 "AND lease_expires_at < ?;",
-                (worker_type, now_iso),
+                reclaim_params,
             )
             for r in cur.fetchall():
                 if r["attempt"] >= r["max_attempts"]:
@@ -284,12 +292,17 @@ class TaskStore:
                     )
 
             # Step 2: claim the next eligible task.
+            claim_params: list[Any] = [worker_type]
+            if site_id is not None:
+                claim_params.append(site_id)
+            claim_params.append(now_iso)
             cur.execute(
                 "SELECT * FROM tasks "
-                "WHERE worker_type = ? AND status IN ('pending', 'retry_wait') "
+                "WHERE worker_type = ?"
+                f"{site_clause} AND status IN ('pending', 'retry_wait') "
                 "AND next_run_at <= ? "
                 f"ORDER BY {_CLAIM_ORDER} LIMIT 1;",
-                (worker_type, now_iso),
+                claim_params,
             )
             row = cur.fetchone()
             if row is None:

@@ -118,6 +118,7 @@ def _build_worker(
     clock: Any | None,
     sleeper: Any | None,
     http_client: Any | None,
+    site_id: str | None = None,
 ) -> Any:
     """Instantiate the requested worker with thread-local stores."""
     kwargs: dict[str, Any] = {
@@ -131,6 +132,8 @@ def _build_worker(
     }
     if lease_owner is not None:
         kwargs["lease_owner"] = lease_owner
+    if site_id is not None:
+        kwargs["site_id"] = site_id
     if worker_type == "graph":
         return GraphWorker(sites_dir=sites_dir, http_client=http_client, **kwargs)
     if worker_type == "watch":
@@ -174,6 +177,7 @@ def run_worker_pool(
     stop_event: threading.Event | None = None,
     lease_ttl_seconds: int = 60,
     now: datetime | None = None,
+    site_id: str | None = None,
 ) -> PoolStats:
     """Run ``worker_type`` tasks with ``concurrency`` worker threads.
 
@@ -207,6 +211,7 @@ def run_worker_pool(
                 clock=clock,
                 sleeper=sleeper,
                 http_client=client,
+                site_id=site_id,
             )
             if once:
                 task = worker.run_once(now=now)
@@ -243,6 +248,7 @@ def run_worker_pool(
             clock=clock,
             sleeper=sleeper,
             http_client=client,
+            site_id=site_id,
         )
         token = set_active_site_limiter_registry(registry)
         stats = PoolStats()

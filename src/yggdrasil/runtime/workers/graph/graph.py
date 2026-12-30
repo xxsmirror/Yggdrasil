@@ -48,6 +48,7 @@ class GraphWorker:
         sleeper: Any | None = None,
         lease_owner: str | None = None,
         lease_ttl_seconds: int = 60,
+        site_id: str | None = None,
     ) -> None:
         self._task_store = task_store
         self._artifact_store = artifact_store
@@ -57,6 +58,7 @@ class GraphWorker:
         self._http_client = http_client
         self._clock = clock
         self._sleeper = sleeper
+        self._site_id = site_id
         self._lease_owner = lease_owner or f"graph-{new_id()}"
         self._lease_ttl = lease_ttl_seconds
 
@@ -69,6 +71,14 @@ class GraphWorker:
             clock=self._clock,
             sleeper=self._sleeper,
         )
+        execution_task = task
+        if manifest.mode == "full" and task.action == "crawl":
+            anchors = self._record_store.list_entity_latest(
+                site_id=task.site_id, limit=1_000_000
+            )
+            params = dict(task.params)
+            params["existing_entity_keys"] = [anchor.entity_key for anchor in anchors]
+            execution_task = task.model_copy(update={"params": params})
         if manifest.mode == "lite":
             resp = ctx.http.get(task.target_url or "")  # type: ignore[union-attr]
             raw = resp.content
@@ -95,14 +105,14 @@ class GraphWorker:
         else:
             result = execute_plugin(
                 "full",
-                task=task,
+                task=execution_task,
                 ctx=ctx,
                 parser=plugin["parser"],
                 connector=plugin["connector"],
             )
         persist_plugin_result(
             result,
-            task=task,
+            task=execution_task,
             task_store=self._task_store,
             record_store=self._record_store,
             event_store=self._event_store,
@@ -114,7 +124,11 @@ class GraphWorker:
         """Claim and process a single graph task (or return ``None`` when idle)."""
         ts = utc_now(now)
         task = self._task_store.claim_next(
-            "graph", self._lease_owner, lease_ttl_seconds=self._lease_ttl, now=ts
+            "graph",
+            self._lease_owner,
+            lease_ttl_seconds=self._lease_ttl,
+            now=ts,
+            site_id=self._site_id,
         )
         if task is None:
             return None

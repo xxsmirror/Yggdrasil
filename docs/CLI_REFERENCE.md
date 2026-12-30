@@ -66,6 +66,7 @@ Enqueue a work order into the task ledger.
 | `--action` | 是 | - | Site-defined action name. |
 | `--url` | 否 | - | Target URL. |
 | `--key` | 否 | - | Idempotency key. |
+| `--params-json`, `--payload-json` | 否 | - | JSON object stored as task.params, e.g. '{"limit": 5}'. |
 | `--priority` | 否 | `50` | - |
 
 ### `ygg run`
@@ -77,6 +78,7 @@ Run a worker consuming tasks from the ledger.
 | 选项 | 必填 | 默认值 | 说明 |
 | --- | --- | --- | --- |
 | `--worker` | 是 | - | watch \| graph \| media |
+| `--site` | 否 | - | Only claim tasks for this site_id. |
 | `--once` | 否 | `False` | Process a single task then exit. |
 | `--max-tasks` | 否 | `1000` | Stop after N tasks. |
 | `--concurrency`, `-c` | 否 | `1` | Number of worker threads (per-site limits are shared). |

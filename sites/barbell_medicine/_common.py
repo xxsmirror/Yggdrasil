@@ -116,6 +116,14 @@ def parse_offset(value: Any) -> int:
     return parsed if parsed >= 0 else 0
 
 
+def existing_entity_keys(task: Any) -> set[str]:
+    """Return entity keys already anchored in ``entity_latest`` (injected by runtime)."""
+    raw = task.params.get("existing_entity_keys")
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return {str(key) for key in raw}
+    return set()
+
+
 def canonicalize_url(url: str) -> str:
     """Return a normalized absolute URL without tracking params or fragment."""
     parsed = urlsplit(url.strip())

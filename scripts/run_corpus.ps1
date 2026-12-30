@@ -8,11 +8,11 @@
        所有 tasks/records/events/artifacts 均落在该独立目录，绝不触碰 .ygg_data。
     2. 自动定位 Conda `Yggdrasil` 环境的 python.exe，并读取仓库根目录 .env；
        若 .env 与当前环境都未配置代理，则默认使用 http://127.0.0.1:7897。
-    3. 默认动作：向 .ygg_corpus 独立任务队列插入一条语料抓取任务并启动 worker 消费。
+    3. 默认动作：向 .ygg_corpus 独立任务队列插入一条语料抓取任务（通过
+       `--payload-json` 透传 {"limit": N}），并启动 worker 仅消费当前站点任务。
     4. -Stats 只读查看 .ygg_corpus 独立库统计（ygg storage stats）。
-    5. 注意：当前 CLI `ygg enqueue` 尚未暴露 --payload-json / --params 参数，
-       因此 -Limit 暂时映射为 `ygg run --max-tasks` 的硬上限防止误触狂爬；
-       待 CLI 暴露后可直接透传 {"limit": N} 给站点插件的 payload.limit。
+    5. -Limit 同时透传给 crawl 的 payload.limit，`ygg run --max-tasks` 使用足够大的
+       消费上限（至少 1000）以完整排空当前站点的 crawl + fetch_article 任务链，避免队列积压。
 
 .PARAMETER Site
     目标长文站点插件 id（仓库 sites/<site_id>/ 必须存在）。
@@ -195,13 +195,16 @@ if (-not (Test-Path -LiteralPath $manifestPath)) {
 Write-Host ("语料库独立数据目录：{0}" -f $CorpusDir) -ForegroundColor Cyan
 Write-Host ("代理：{0}" -f $env:YGG_HTTP_PROXY) -ForegroundColor DarkGray
 
-Invoke-YggCli @("enqueue", $Site, "--worker", $Worker, "--action", $Action)
+# PowerShell 5 原生参数传递会吞掉未转义的内部双引号，这里将 JSON 内部引号转义后交给 python。
+$payloadJson = '{\"limit\":' + $Limit + '}'
+Invoke-YggCli @("enqueue", $Site, "--worker", $Worker, "--action", $Action, "--payload-json", $payloadJson)
 if ($script:LastYggExitCode -ne 0) {
     Write-Host ("入队失败（exit_code={0}）。" -f $script:LastYggExitCode) -ForegroundColor Red
     exit $script:LastYggExitCode
 }
 
-Write-Host ("提示：当前 ygg enqueue 尚未暴露 --payload-json，-Limit={0} 暂作为本次 ygg run 的 --max-tasks 风控上限；待 CLI 支持后由本脚本透传 payload.limit。" -f $Limit) -ForegroundColor Yellow
-
-Invoke-YggCli @("run", "--worker", $Worker, "--concurrency", "$Concurrency", "--max-tasks", "$Limit")
+$maxTasks = [Math]::Max(1000, $Limit * 2 + 10)
+Write-Host ("已透传 payload.limit={0}；消费上限 --max-tasks={1}，仅处理站点 {2}。" -f $Limit, $maxTasks, $Site) -ForegroundColor DarkGray
+Invoke-YggCli @("run", "--worker", $Worker, "--site", $Site, "--concurrency", "$Concurrency", "--max-tasks", "$maxTasks")
 exit $script:LastYggExitCode
+

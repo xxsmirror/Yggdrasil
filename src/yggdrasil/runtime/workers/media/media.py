@@ -91,11 +91,13 @@ class MediaWorker:
         http_client: Any | None = None,
         credentials: Any | None = None,
         sleeper: Any | None = None,
+        site_id: str | None = None,
     ) -> None:
         self._task_store = task_store
         self._artifact_store = artifact_store
         self._record_store = record_store
         self._event_store = event_store
+        self._site_id = site_id
         # When no downloader (and thus no custom RangeTransport) is injected,
         # the worker lazily builds one that reuses the site's gated HTTPClient
         # (proxy + credentials + rate-limit + breaker) via HTTPClient.stream_get.
@@ -268,7 +270,11 @@ class MediaWorker:
         """Claim and process a single media task (or return ``None`` when idle)."""
         ts = utc_now(now)
         task = self._task_store.claim_next(
-            "media", self._lease_owner, lease_ttl_seconds=self._lease_ttl, now=ts
+            "media",
+            self._lease_owner,
+            lease_ttl_seconds=self._lease_ttl,
+            now=ts,
+            site_id=self._site_id,
         )
         if task is None:
             return None

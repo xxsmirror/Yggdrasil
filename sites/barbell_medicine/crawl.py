@@ -14,6 +14,7 @@ from ._common import (
     HEADERS,
     canonicalize_url,
     entity_key,
+    existing_entity_keys,
     normalize_published_at,
     parse_limit,
     parse_offset,
@@ -143,15 +144,20 @@ def discover_articles(task: Any, ctx: Any) -> list[dict[str, Any]]:
 
 
 def crawl(task: Any, ctx: Any) -> PluginResult:
-    """Dispatch one bounded batch of article fetch tasks (resumable cursor)."""
+    """Dispatch up to ``payload.limit`` new articles; page only on leftover quota."""
     limit = parse_limit(task.params.get("limit"))
     offset = parse_offset(task.params.get("offset"))
+    existing = existing_entity_keys(task)
     articles = discover_articles(task, ctx)
-    batch = articles[offset : offset + limit]
+    page = articles[offset : offset + limit]
 
     specs: list[TaskSpec] = []
-    for item in batch:
+    newly_enqueued = 0
+    for item in page:
         url = item["url"]
+        key = entity_key(task.site_id, url)
+        if key in existing:
+            continue
         specs.append(
             TaskSpec(
                 site_id=task.site_id,
@@ -159,23 +165,31 @@ def crawl(task: Any, ctx: Any) -> PluginResult:
                 action="fetch_article",
                 target_url=url,
                 params={
-                    "entity_key": entity_key(task.site_id, url),
+                    "entity_key": key,
                     "published_at": item.get("published_at"),
                     "slug": item.get("slug") or "",
                 },
-                idempotency_key=entity_key(task.site_id, url),
+                idempotency_key=key,
                 priority=40,
             )
         )
-    next_offset = offset + limit
-    if next_offset < len(articles):
+        newly_enqueued += 1
+        if newly_enqueued >= limit:
+            break
+
+    remaining_limit = limit - newly_enqueued
+    next_offset = offset + len(page)
+    if remaining_limit > 0 and next_offset < len(articles):
         specs.append(
             TaskSpec(
                 site_id=task.site_id,
                 worker_type="graph",
                 action="crawl",
-                params={"offset": next_offset, "limit": limit},
-                idempotency_key=f"{task.site_id}:crawl:offset:{next_offset}",
+                params={"offset": next_offset, "limit": remaining_limit},
+                idempotency_key=(
+                    f"{task.site_id}:crawl:offset:{next_offset}:"
+                    f"limit:{remaining_limit}:{task.task_id}"
+                ),
                 priority=45,
             )
         )

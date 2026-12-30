@@ -159,23 +159,48 @@ def test_crawl_limit_batches_and_continuation_cursor() -> None:
         ctx = make_test_context(SITE_ID, sites_dir=SITES_ROOT, transport=fake)
         return connector.run(_task(params=params), ctx).next_tasks
 
+    all_specs = run_crawl({"limit": 100})
+    all_urls = [spec.target_url for spec in all_specs if spec.action == "fetch_article"]
+    assert len(all_urls) == 6
+    assert not any(spec.action == "crawl" for spec in all_specs)
+
+    # Quota filled by new articles in this page: must NOT derive a next crawl page.
     defaulted = run_crawl({})
     fetch_default = [spec for spec in defaulted if spec.action == "fetch_article"]
-    assert len(fetch_default) == 5  # default payload.limit == 5
-    cont = [spec for spec in defaulted if spec.action == "crawl"]
-    assert len(cont) == 1 and cont[0].params == {"offset": 5, "limit": 5}
+    assert [spec.target_url for spec in fetch_default] == all_urls[:5]  # default limit 5
+    assert not any(spec.action == "crawl" for spec in defaulted)
 
     first = run_crawl({"limit": 2})
     fetch_first = [spec for spec in first if spec.action == "fetch_article"]
-    cont_first = [spec for spec in first if spec.action == "crawl"]
-    assert len(fetch_first) == 2
-    assert len(cont_first) == 1 and cont_first[0].params == {"offset": 2, "limit": 2}
+    assert [spec.target_url for spec in fetch_first] == all_urls[:2]
+    assert not any(spec.action == "crawl" for spec in first)
     assert all(spec.idempotency_key.startswith("barbell_medicine:article:") for spec in fetch_first)
 
-    second = run_crawl({"offset": 2, "limit": 2})
-    fetch_second = [spec for spec in second if spec.action == "fetch_article"]
-    assert len(fetch_second) == 2
-    assert set(s.target_url for s in fetch_first).isdisjoint(s.target_url for s in fetch_second)
+    # Skipping one anchored article in the 2-item page leaves 1 quota for the next page.
+    existing_one = [f"barbell_medicine:article:{all_urls[0]}"]
+    skipped_one = run_crawl({"limit": 2, "existing_entity_keys": existing_one})
+    fetch_skipped_one = [spec for spec in skipped_one if spec.action == "fetch_article"]
+    cont_skipped_one = [spec for spec in skipped_one if spec.action == "crawl"]
+    assert [spec.target_url for spec in fetch_skipped_one] == [all_urls[1]]
+    assert len(cont_skipped_one) == 1
+    assert cont_skipped_one[0].params == {"offset": 2, "limit": 1}
+
+    next_page = run_crawl(
+        {"offset": 2, "limit": 1, "existing_entity_keys": existing_one}
+    )
+    fetch_next = [spec for spec in next_page if spec.action == "fetch_article"]
+    assert [spec.target_url for spec in fetch_next] == [all_urls[2]]
+    assert not any(spec.action == "crawl" for spec in next_page)
+
+    # Entire page skipped: carry the full remaining quota to the next page.
+    existing_two = [
+        f"barbell_medicine:article:{all_urls[0]}",
+        f"barbell_medicine:article:{all_urls[1]}",
+    ]
+    skipped_all = run_crawl({"limit": 2, "existing_entity_keys": existing_two})
+    assert not any(spec.action == "fetch_article" for spec in skipped_all)
+    cont_all = [spec for spec in skipped_all if spec.action == "crawl"]
+    assert len(cont_all) == 1 and cont_all[0].params == {"offset": 2, "limit": 2}
 
     tail = run_crawl({"offset": 4, "limit": 5})
     fetch_tail = [spec for spec in tail if spec.action == "fetch_article"]
@@ -305,28 +330,40 @@ def test_incremental_resume_skips_already_fetched_articles(tmp_path: Path) -> No
 
     fake = FakeHTTPTransport()
     fake.add(PAGE1_URL, _fixture("wp_posts_page1.json"), content_type="application/json", headers={"X-WP-TotalPages": "1"})
-    fake.add(PAGE1_URL, _fixture("wp_posts_page1.json"), content_type="application/json", headers={"X-WP-TotalPages": "1"})
     for url in article_urls:
         fake.add(url, _fixture("article_main.html"), content_type="text/html")
 
     processed = _run_graph_worker(tmp_path, fake, _task(params={"limit": 2}))
-    assert len(processed) == 5  # crawl + 2 articles + continuation crawl + 1 article
-    assert _record_count(tmp_path) == 3
-    article_calls_before = sum(1 for call in fake.calls if call["url"] in article_urls)
-    assert article_calls_before == 3
+    assert len(processed) == 3  # crawl + 2 articles (quota filled, no next page)
+    assert _record_count(tmp_path) == 2
+    article_calls_first = sum(1 for call in fake.calls if call["url"] in article_urls)
+    assert article_calls_first == 2
 
+    # Second run skips anchored articles, pages once, then fetches the last article.
+    fake.add(PAGE1_URL, _fixture("wp_posts_page1.json"), content_type="application/json", headers={"X-WP-TotalPages": "1"})
     fake.add(PAGE1_URL, _fixture("wp_posts_page1.json"), content_type="application/json", headers={"X-WP-TotalPages": "1"})
     rerun = _task(params={"limit": 2})
     second_processed = _run_graph_worker(tmp_path, fake, rerun)
-    assert len(second_processed) == 1
+    assert len(second_processed) == 3  # crawl + continuation crawl + 1 new article
+    assert _record_count(tmp_path) == 3
+    article_calls_second = sum(1 for call in fake.calls if call["url"] in article_urls)
+    assert article_calls_second == 3
+
+    # Third run: all 3 anchored; page skipping must not re-fetch any article page.
+    fake.add(PAGE1_URL, _fixture("wp_posts_page1.json"), content_type="application/json", headers={"X-WP-TotalPages": "1"})
+    fake.add(PAGE1_URL, _fixture("wp_posts_page1.json"), content_type="application/json", headers={"X-WP-TotalPages": "1"})
+    rerun_all = _task(params={"limit": 2})
+    third_processed = _run_graph_worker(tmp_path, fake, rerun_all)
+    assert len(third_processed) == 2
     assert _record_count(tmp_path) == 3
     article_calls_after = sum(1 for call in fake.calls if call["url"] in article_urls)
-    assert article_calls_after == article_calls_before
+    assert article_calls_after == article_calls_second
 
     task_store = TaskStore(tmp_path / "tasks.db")
     try:
-        stored = task_store.get_task(rerun.task_id)
-        assert stored is not None and stored.status == "succeeded"
+        for task in (rerun, rerun_all):
+            stored = task_store.get_task(task.task_id)
+            assert stored is not None and stored.status == "succeeded"
     finally:
         task_store.close()
 

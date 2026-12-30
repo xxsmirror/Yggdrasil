@@ -58,6 +58,7 @@ class WatchWorker:
         sleeper: Any | None = None,
         lease_owner: str | None = None,
         lease_ttl_seconds: int = 60,
+        site_id: str | None = None,
     ) -> None:
         self._task_store = task_store
         self._artifact_store = artifact_store
@@ -67,6 +68,7 @@ class WatchWorker:
         self._http_client = http_client
         self._clock = clock
         self._sleeper = sleeper
+        self._site_id = site_id
         self._lease_owner = lease_owner or f"watch-{new_id()}"
         self._lease_ttl = lease_ttl_seconds
         self.last_artifacts: list[Artifact] = []
@@ -274,7 +276,11 @@ class WatchWorker:
         """Claim and process a single watch task (or return ``None`` when idle)."""
         ts = utc_now(now)
         task = self._task_store.claim_next(
-            "watch", self._lease_owner, lease_ttl_seconds=self._lease_ttl, now=ts
+            "watch",
+            self._lease_owner,
+            lease_ttl_seconds=self._lease_ttl,
+            now=ts,
+            site_id=self._site_id,
         )
         if task is None:
             return None
