@@ -1,9 +1,28 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Patch v1.3.1：RetryPolicy 真实退避 + 自动维护默认关闭 + 跨进程存储维护锁** — **DONE（代码与全量离线验证全绿，等待用户验收；未提交 Git）**。前一阶段 Slice 10C（后台静默守护 + 双击脚本）已完成并包含在提交 `1d4c61a` 中。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Patch v1.3.1 为当前未提交工作树改动。
+- Active Stage: **Slice 11A：长文语料底座（HTML→Markdown 能力、`article.item` 契约、`.ygg_corpus` 物理隔离入口）** — **DONE（代码与全量离线验证全绿，等待用户验收；未提交 Git）**。前一阶段 Patch v1.3.1 已完成并保留为同一未提交工作树改动。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Patch v1.3.1 与 Slice 11A 为当前未提交工作树改动。
 - Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`（如 `.tmp_pytest`）。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+
+## Slice 11A Completion Record（长文语料底：HTML→Markdown、`article.item` 契约、`.ygg_corpus` 隔离入口）
+- **1. 轻量 HTML→Markdown 能力（`src/yggdrasil/capabilities/markdown.py` 新增）**
+  - 提供纯函数 `html_to_markdown(html, *, base_url=None, content_selector=None) -> str` 与 `count_words(text) -> int`。
+  - 核查 Conda 环境与 `pyproject.toml` 核心依赖均无 `beautifulsoup4`，故采用 **纯 stdlib**（`html.parser` + `urllib.parse` + `re`）实现，零新增依赖、不污染 `ygg-export` 轻量边界。
+  - 剔除 `script`(非数学脚本)/`style`/`nav`/`footer`/`aside`/`noscript`/`iframe`/`form` 等噪声；正文容器按 `content_selector`（支持 tag/#id/.class 及后代组合）→ `article` → `main` → `body` 回退；保留 h1~h6、段落、嵌套 ul/ol、blockquote、`pre/code` 语言围栏代码块、HTML 表格转 Markdown 表格、`base_url` 绝对化链接与图片；识别并原样保留 MathJax `<script type="math/tex[; mode=display]">`、KaTeX `<annotation encoding="application/x-tex">`（display/inline 不重复渲染）及正文 `$...$`/`$$...$$`；围栏内外空行清洗（最多保留单个空行，代码块内空白不动）。
+  - `count_words`：英文按词（含 `'`/`-` 连接词）+ CJK（汉字/假名/谚文）逐字计数。
+  - `src/yggdrasil/capabilities/__init__.py` 改用 PEP 562 `__getattr__` 懒导出 `html_to_markdown`/`count_words`，避免导入 `capabilities` 时把 markdown 拖入未声明该能力的 `ygg-export` 最小包。
+- **2. 契约与物理隔离入口**
+  - `docs/PLUGIN_API.md` 新增第 9 节「长文知识库契约（`schema_id = "article.item"`）」：固化 `title`/`url`/`content_markdown`/`domain_tag`/`author`/`published_at`/`section_path`/`lang`/`word_count`/`extra` 字段与两条铁律（`manifest.yaml` 的 `schedules: []`；抓取任务支持 `payload.limit` 与 `entity_latest`/`entity_key` 断点续传）。
+  - `src/yggdrasil/storage/policy.py` 已核对：`DEFAULT_SCHEMA_BINDINGS["article.item"] == "text_archive"`，无需改动。
+  - `scripts/run_corpus.ps1` 新增（UTF-8 BOM）：强制 `YGG_DATA_DIR=.ygg_corpus`（并显式 `--data-dir .ygg_corpus` 调 `python -m yggdrasil`），自动定位 Conda `Yggdrasil` python、加载 `.env`、缺省代理 `http://127.0.0.1:7897`；支持 `-Site`/`-Action`(默认 crawl)/`-Limit`(默认 5)/`-Concurrency`(默认 2)/`-Stats`，另提供可选 `-Worker`(默认 graph)。
+  - CLI 实测核实：`ygg enqueue`、`ygg run`、`ygg storage stats` 配合 `--data-dir` 与 `YGG_DATA_DIR` 均可无缝工作；但当前 `ygg enqueue` **尚未暴露 `--payload-json`/`--params`**（`--help` 无此选项），脚本已将 `-Limit` 暂映射为 `ygg run --max-tasks` 硬上限防误触全量狂爬，并在输出与文档中说明；待后续给 CLI 补齐参数后再透传 `payload.limit`。另发现 `.gitignore` 仅忽略 `.ygg_data/`、未含 `.ygg_corpus/`（不在本切片允许范围，待用户授权后补入）。
+- **3. 测试与验证**
+  - 新增 `tests/capabilities/test_markdown.py`（12 项）：标题/段落/空行折叠、嵌套 ul/ol、blockquote、带语言代码块与行内代码、Markdown 表格与管道转义、`base_url` 相对链接/图片绝对化、噪声节点剔除、`content_selector` 与 article/main/body 回退、MathJax script、KaTeX annotation（无重复渲染）、正文 `$...$`/`$$...$$` 与货币符号保护、中英日混合 `count_words`、懒导出与 `ygg-export` 轻量边界守卫。
+  - 新增 `tests/storage/test_corpus_isolation.py`（3 项）：`article.item` 命中 `text_archive` 策略；`.ygg_data` 与 `.ygg_corpus` 两个 `data_dir` 写入同 `site_id`/`entity_key` 的 `article.item` 后 `records.db` 与 `entity_latest` 行级完全隔离；`run_corpus.ps1` UTF-8 BOM 与关键参数/隔离目录断言。
+  - PowerShell 解析器校验 `scripts/run_corpus.ps1`：**0 语法错误**（tokens=1079，UTF-8 BOM 已确认 EF BB BF）；实际冒烟执行 `run_corpus.ps1 -Stats` 成功定位 Conda `Yggdrasil` python，`storage stats` 输出 `storage stats: E:\Space\Yggdrasil\.ygg_corpus` 且退出码 0（临时 `.ygg_corpus` 已清理，未触碰 `.ygg_data`）。
+  - `ruff check src sites tests` → **All checks passed!**；`ygg docs sync --check` → 两份自动文档均 `[ok]`；全量 `pytest -q`（Conda Yggdrasil、工作区 TEMP/`--basetemp`）→ **374 passed, 1 warning**（Patch v1.3.1 基线 359 passed，净增 15 项；唯一 warning 仍为 Starlette TestClient httpx 上游弃用提示）。
+  - `sites/` 零改动；未触碰 `.ygg_data/` 真实数据；未执行 `git commit`，等待用户验收授权。
 
 ## Patch v1.3.1 Completion Record（真实退避 + 自动维护安全关闭 + 跨进程维护锁）
 - **1. `RetryPolicy` 默认真实退避（`src/yggdrasil/capabilities/retry.py`）**

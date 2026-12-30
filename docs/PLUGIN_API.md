@@ -211,3 +211,24 @@ def test_watch_diff_and_artifacts(tmp_path: Path):
 ## 8. 拆包交付边界
 
 `ygg-export` 只拷贝：最小 `contracts` + 核心 `storage`/`runtime`（含 `_dispatch.py` 与目标 Worker）、`manifest.capabilities` 声明的能力模块、以及 `sites/<site_id>/` 内非黑名单文件（自动带上 `rank.py`/`_common.py` 等子模块，排除 `tests/`、`__pycache__`、`.env`、`*.db`）。因为相对导入不依赖仓库根路径，按第 2 节拆分的子文件在独立交付包内可直接运行。
+
+## 9. 长文知识库契约（`schema_id = "article.item"`）
+
+适用于 `core-econ.org`、`psyche.co`、`learningscientists.org/blog`、`barbellmedicine.com/blog/` 等长文/教材类知识库。`Record.schema_id` 固定为 `"article.item"`，`Record.data` 标准字段：
+
+| 字段 | 类型 | 必填/默认 | 说明 |
+| --- | --- | --- | --- |
+| `title` | `str` | 必填 | 文章标题 |
+| `url` | `str` | 必填 | 规范化绝对 URL（去追踪参数，保留必要定位锚点） |
+| `content_markdown` | `str` | 必填 | 由 `yggdrasil.capabilities.markdown.html_to_markdown` 生成的正文 Markdown |
+| `domain_tag` | `str` | 必填 | `finance_econ` / `psychology` / `fitness_health` / `learning_execution` |
+| `author` | `str \| None` | 必填（可为 `None`） | 作者或机构名 |
+| `published_at` | `str \| None` | 必填（可为 `None`） | ISO-8601 日期或时间（UTC） |
+| `section_path` | `list[str]` | 默认 `[]` | 教材目录 / 章节层级 |
+| `lang` | `str` | 默认 `"en"` | 语言代码 |
+| `word_count` | `int` | 默认 `0` | `count_words(content_markdown)` 结果 |
+| `extra` | `dict` | 可选 | 扩展字段（来源栏目、标签、阅读时长等） |
+
+长文知识库插件两条隔离铁律：
+1. **`manifest.yaml` 的 `schedules` 必须留空（`[]`）**，避免被 `.ygg_data/` 的日常榜单定时任务（`ygg schedule run`）误触发；长文语料统一由 `scripts/run_corpus.ps1` 显式入队，其 `YGG_DATA_DIR` 固定指向独立库 `.ygg_corpus/`，与 `.ygg_data/` 物理隔离。
+2. **抓取任务支持 `payload.limit` 与断点续传**：站点 action 读取 `task.params.get("limit")` 限制单次最多抓取篇数（先抓 3～5 篇验货，再放开全量增量跑）；文章 `entity_key` 使用稳定规范化 URL / 文章 id，派生文章抓取任务时使用稳定 `idempotency_key` 并依赖 `dedupe_succeeded=True` 跳过已成功文章，同时以 `entity_latest` 锚点识别既有实体，实现重复运行的断点续传与不重复入库。
