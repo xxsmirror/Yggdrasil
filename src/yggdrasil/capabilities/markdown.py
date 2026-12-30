@@ -112,7 +112,10 @@ _MATH_CONTAINER_TAGS = frozenset({"math", "mjx-container"})
 _BR_TOKEN = "\uE000"
 
 _MATH_SPAN_RE = re.compile(
-    r"(\$\$[\s\S]+?\$\$|(?<!\\)\$(?!\s)(?:\\.|[^$\n\\])+?(?<!\s)\$)"
+    r"(\$\$[\s\S]+?\$\$"
+    r"|(?<!\\)\\\[[\s\S]*?(?<!\\)\\\]"
+    r"|(?<!\\)\\\([\s\S]*?(?<!\\)\\\)"
+    r"|(?<!\\)\$(?!\s)(?:\\.|[^$\n\\])+?(?<!\s)\$)"
 )
 
 _COMPOUND_RE = re.compile(
@@ -475,12 +478,23 @@ def _render_math(math: _Math) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _normalize_math_span(part: str) -> str:
+    """Normalize raw TeX delimiters (``\\[..\\]`` / ``\\(..\\)``) to Markdown math."""
+    if part.startswith("\\[") and part.endswith("\\]"):
+        tex = part[2:-2].strip()
+        return f"$$\n{tex}\n$$" if tex else ""
+    if part.startswith("\\(") and part.endswith("\\)"):
+        tex = part[2:-2].strip()
+        return f"${tex}$" if tex else ""
+    return part
+
+
 def _collapse_ws_preserving_math(text: str) -> str:
     parts = _MATH_SPAN_RE.split(text)
     out: list[str] = []
     for index, part in enumerate(parts):
         if index % 2 == 1:
-            out.append(part)
+            out.append(_normalize_math_span(part))
         else:
             out.append(re.sub(r"\s+", " ", part))
     return "".join(out)
@@ -788,6 +802,9 @@ def _render_block(node: _Node, ctx: _RenderContext) -> str:
         return f"{'#' * level} {content}" if content else ""
     if tag == "p":
         return _clean_inline(_render_inline_children(node, ctx), breaks="newline")
+    if tag == "dt":
+        content = _clean_inline(_render_inline_children(node, ctx), breaks="space")
+        return f"**{content}**" if content else ""
     if tag in ("ul", "ol"):
         return _render_list(node, ctx)
     if tag == "li":

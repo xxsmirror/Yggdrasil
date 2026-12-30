@@ -1,9 +1,31 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 11B 实弹验收修复：`crawl` limit 截断语义 + `run_corpus.ps1` payload.limit/站点过滤透传** — **DONE（离线验证全绿，已提交 Slice 11B 基线 `151a13d` 之后的未提交修复；等待用户清空 `.ygg_corpus` 重测后授权提交）**。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Slice 11B 已提交 `151a13d`；当前未提交工作树仅含本次实弹验收修复。
+- Active Stage: **Slice 11C 接入 `psyche.co` 与 `core-econ.org` + 沉淀固定新站接入模板** — **DONE（离线验证全绿：409 passed；等待用户本机实弹验收，未执行 Git 提交）**。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Slice 11B 已提交 `151a13d`；当前未提交工作树为 Slice 11B 实弹验收修复 + Slice 11C。
 - Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`（如 `.tmp_pytest`）。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+
+## Slice 11C Completion Record（长文最后两站：`psyche` 与 `core_econ` + 固定新站接入模板）
+- **1. 实弹探路结论（Conda `Yggdrasil` + 代理 `http://127.0.0.1:7897`）**
+  - `psyche.co`：主 Sitemap `https://assets.psyche.co/sitemaps/psyche/main.xml` 可用（约 2070 条 URL，服务端 gzip；含 `/guides/` 307、`/ideas/` 983、`/videos/` 383 及根页/短记等），站点为 Next.js 服务端渲染 HTML，无需解析 `__NEXT_DATA__`。按路径过滤 `psyche.co/(guides|ideas)/<slug>`（恰好两段），自然排除纯视频 `Films`/`/videos/`、根页与短记；页面无正文容器或词数 `< 100` 返回跳过事件。正文容器：Guides 因多个 `div.article-content` 分段，须用 `div#guide-content div.group` 整包；Ideas 用 `div.article-content`（排除 `figure.ld-newsletter-block-wrapper`、`div.mt-10`、`div.flex.flex-wrap.gap-x-6` 营销/分享/标签条）。元数据取 JSON-LD `Article`（`headline`/`author`/`datePublished`）与 `BreadcrumbList`（Guides/Heal/Anxiety），标题优先页面 `<h1>`。
+  - `core-econ.org`：`https://www.core-econ.org/the-economy/...` 301 跳转至 `https://books.core-econ.org/the-economy/...`（`HTTPClient` 不自动跟随重定向，故插件直接用 `books.core-econ.org` 并把 `www/core-econ.org` 规范化为 books 主机）。教材目录用两份 Contents 页 `.../microeconomics/0-3-contents.html` 与 `.../macroeconomics/0-3-contents.html`，解析嵌套 `ol.toc-list`：`li.toc-entry-title` 的 `span.toc-entry-text` 为单元标题（`1—...` 归一为 `Unit 1: ...`），其子 `ol.toc-list` 内每个 `<a>` 为带编号章节；只收编号单元节（Micro 148 + Macro 143 = 291 节），跳过前言/附录/术语表/索引等顶层 frontmatter/endmatter 与片段重复。`section_path = [ "The Economy 2.0: Microeconomics|Macroeconomics", "Unit N: ..." ]`。正文 `div.content`，排除 `h1`（单元页眉）、`div.box.citation`（How to cite）、`div.chapter-opener-wrapper`、`div.figure-buttons`/`span.figure-download`、`div.video`；公式为原始 TeX `\(...\)`（行内）与 `\[...\]`（含多行 `\begin{align*}`），定义框为 `dl.definition > dt.definition-term / dd.definition-description`，表格为 `<table>`，元数据取 `h2` 章节标题、`meta property="esdate"`（2023-01-26）与 `eslang`，作者固定 `The CORE Team`。
+  - 真实裁剪/脱敏样本已落盘：`sites/psyche/tests/fixtures/{sitemap_sample.xml,article_guide.html,article_idea.html}`（真实 Sitemap 子集含 roots/videos/6 guides/6 ideas；正文保留 `#guide-content`、`article-content`、Newsletter/分享噪声与 JSON-LD）；`sites/core_econ/tests/fixtures/{microeconomics_contents.html,macroeconomics_contents.html,article_feasible_set.html,article_production.html}`（真实 TOC 结构与含公式/定义框/表格的章节正文，保留 masthead/页脚噪声）。
+- **2. `markdown.py` 最小修复（真实页面暴露的提取缺陷）**
+  - 扩展 `_MATH_SPAN_RE` 支持原始 TeX 分隔符 `\(...\)` 与 `\[...\]`（负向后行断言避开 `\\[..]` 换行间距），并在 `_collapse_ws_preserving_math` 中将其规范为 `$...$` / `$$\n...\n$$`，保留 `align*` 多行换行与 `&` 对齐符。
+  - 为 `<dt>` 增加术语加粗渲染（`**term**`），保住 `<dl class="definition">` 术语与释义的配对结构；既有 12 项 markdown 能力测试零回归。
+- **3. 两个独立长文站点插件（均新增，严格复用 11B 调度规矩）**
+  - `sites/psyche/`：`site_id=psyche`、`domain_tag=psychology`、`mode=full`、`proxy_mode=inherit`、rpm 12 / max_concurrency 1、`schedules: []`；入口 `crawl`（Sitemap 发现，`limit` 默认 5，按 `entity_latest` 注入的 `existing_entity_keys` 跳过旧文，凑满 `limit` 即止、不留翻页尾巴，仅配额未满时带 `remaining_limit` 派生 continuation `crawl`），`fetch_article` 产出 JSON-LD 元数据完整 `article.item`（`section_path` 如 `["Guides","Heal","Anxiety"]`）。
+  - `sites/core_econ/`：`site_id=core_econ`、`domain_tag=finance_econ`、`mode=full`、`proxy_mode=inherit`、rpm 12 / max_concurrency 1、`schedules: []`；入口 `crawl`（每次抓取两本教材 Contents 并合并为稳定 291 节顺序，同样遵守 `limit` 精确截断与增量续传），`fetch_article` 透传 TOC 的 `title`/`section_path`/`book`，产出含 `section_path`（书名+单元）的 `article.item`。
+- **4. 固定新站接入模板（新增 `docs/ONBOARD_SITE_TEMPLATE.md`）**
+  - 顶部填空区（目标 URL、站点 ID、数据模式 `ranking.item`/`article.item`、领域标签、代理模式 `direct`/`inherit`、是否挂定时、探路代理、允许改动范围）+ 完整硬红线 + 固定执行流（实弹探路留 fixture → 契约字段对齐 → `limit` 配额截断/增量跳过 → 离线单测禁网 → `ygg docs sync`/`ruff`/`pytest` 门禁 → 本机实弹验收命令）+ 可直接复制的发单骨架，覆盖榜单站与四类长文站。
+- **5. 测试与验证**
+  - 新增 `sites/psyche/tests/test_psyche.py`（9 项）与 `sites/core_econ/tests/test_core_econ.py`（9 项），共 18 项全离线（`FakeHTTPTransport`，零真实网络）：manifest 契约（含 `schedules == []`/rpm 12/入口 `crawl`+`graph`）、Sitemap 过滤去重与真实 fixture 发现、TOC 解析 291 节与 `section_path`/前附录过滤、默认 `limit=5` 截断不派生尾巴、跳过旧文扣减配额翻页/整页旧/尾部/幂等 key、Guide/Idea 与数学教材 `article.item` 全字段、公式（行内 `$h$`、`$$\nc = w(24 - t)\n$$`、多行 `\begin{align*}`）/表格/定义框术语保留、噪声容器剔除、短页与缺容器跳过事件、`GraphWorker` 临时 SQLite 端到端断点续传（二次运行跳过已锚定且正文页调用不增、全部锚定后零正文请求）。
+  - `ygg docs sync`：`docs/SITES_CATALOG.md` updated（站点清单 14 → 16，出现 `psyche`/`core_econ` 且定时列为 `-`），`docs/CLI_REFERENCE.md` unchanged；`ygg docs sync --check` 两份 `[ok]`；`ruff check src sites tests` → **All checks passed!**；全量 `pytest -q`（工作区 `TEMP`/`--basetemp`）→ **409 passed, 1 warning in 133.43s**（Slice 11B 基线 391 + 18 项，唯一 warning 仍为 Starlette TestClient httpx 上游弃用提示；含 AST 架构审计与 `ygg-export` 黑盒冒烟）。
+  - 仅改动允许范围：新增 `sites/psyche/**`、`sites/core_econ/**`、`docs/ONBOARD_SITE_TEMPLATE.md`，最小修改 `src/yggdrasil/capabilities/markdown.py`，更新 `docs/ARCHITECTURE_MAP.md`、`HANDOFF.md`，`docs/SITES_CATALOG.md` 由 `ygg docs sync` 自动更新；零改动既有 7 个榜单插件及 `learning_scientists`/`barbell_medicine`，未触碰 `.ygg_data/` 与 `.ygg_corpus/`，未执行 `git commit`。
+- **6. 用户本机实弹验收建议**
+  1. Conda `Yggdrasil` 环境运行 `.\scripts\run_corpus.ps1 -Site psyche -Limit 5`（默认代理 `http://127.0.0.1:7897`、`YGG_DATA_DIR=.ygg_corpus`）；再跑一次同命令，确认仅抓后续未入库长文、记录含 `Guides`/`Ideas` 长文与 `section_path`。
+  2. 运行 `.\scripts\run_corpus.ps1 -Site core_econ -Limit 5`；首轮应产出 Micro Unit 1 的 5 节，含公式/定义框/表格且 `section_path` 为 `["The Economy 2.0: Microeconomics", "Unit 1: …"]`；二次运行确认续抓后续节不重复请求已入库章节。
+  3. 用 `.\scripts\run_corpus.ps1 -Stats` 或 `ygg storage stats --data-dir .ygg_corpus` 检查记录/事件；验收满意后再明确授权 Git 提交。
 
 ## Slice 11B 实弹验收修复记录（crawl limit 截断 + run_corpus 透传 payload/站点过滤）
 - **1. `crawl` 增量 `limit` 语义（`sites/learning_scientists/crawl.py`、`sites/barbell_medicine/crawl.py`、两份 `_common.py`）**
