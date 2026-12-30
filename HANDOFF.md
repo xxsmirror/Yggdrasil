@@ -1,9 +1,33 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 11A：长文语料底座（HTML→Markdown 能力、`article.item` 契约、`.ygg_corpus` 物理隔离入口）** — **DONE（代码与全量离线验证全绿，等待用户验收；未提交 Git）**。前一阶段 Patch v1.3.1 已完成并保留为同一未提交工作树改动。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Patch v1.3.1 与 Slice 11A 为当前未提交工作树改动。
+- Active Stage: **Slice 11B：接入首批 2 个长文知识库站点（`learning_scientists` 与 `barbell_medicine`）** — **DONE（代码、离线测试与全量验证全绿，等待用户本机实弹验收；未提交 Git）**。Slice 11A 及此前 Patch v1.3.1 保留为同一未提交工作树。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Patch v1.3.1、Slice 11A 与 Slice 11B 为当前未提交工作树改动。
 - Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`（如 `.tmp_pytest`）。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+
+## Slice 11B Completion Record（首批 2 个长文知识库站点：`learning_scientists` 与 `barbell_medicine`）
+- **1. 实弹探路结论（Conda `Yggdrasil` + 代理 `http://127.0.0.1:7897`）**
+  - `learning_scientists`（Squarespace）：无 WordPress API；**公开 Sitemap XML `https://www.learningscientists.org/sitemap.xml` 可用**（约 1 MB，保留文档顺序即最新在前，734 条 `/blog/` 文章，需过滤 `/blog/tag/`、`/blog/category/`、`/blog/` 根页）；RSS `?format=rss` 仅最新 20 条，故未采用。
+  - `barbell_medicine`（WordPress）：`/blog/` 会跳转 `/articles/`；**公开 WP REST API `https://www.barbellmedicine.com/wp-json/wp/v2/posts` 可用**（`per_page=100` 共 287 篇 / 3 页，`X-WP-TotalPages` 分页头清晰），列表用 `_fields=id,date,date_gmt,link,slug,title,categories` 保持轻量；Sitemap index / RSS 也开放但未作为主路径。
+  - 正文容器：LS 用 `div.blog-item-content`（已隔离页头导航、作者卡片、分享、评论、页脚）；BM 无 `<article>/<main>` 包裹，必须显式用 `div.bbm-single-content`（可隔离侧边栏、作者营销卡、分享区、评论、页脚），实测其内部还夹带营销卡 `div.bbm-cta-card`（Vital 5 Action Plan），需在渲染阶段剔除。
+  - 真实 HTML 裁剪脱敏样本已落盘：`sites/learning_scientists/tests/fixtures/{sitemap_sample.xml,article_main.html,article_short.html}`（含真实 tag/category 噪声页与 57 词短公告 "See you in 2027!"）；`sites/barbell_medicine/tests/fixtures/{wp_posts_page1.json,wp_posts_page2.json,article_main.html}`（已剥离 script/style/svg 与无关大块）。
+- **2. `markdown.py` 最小修复（真实页面暴露的提取缺陷）**
+  - 为 `html_to_markdown()` 增加向后兼容的可选参数 `exclude_selector: str | None = None`（复用现有简单选择器解析与 `_matches_chain`，在渲染前给匹配节点打 `excluded` 标记，`_is_noise` 自动跳过），用于剔除夹在正文容器内部的分享条/促销 CTA/订阅弹窗；原有调用与 12 项能力测试零受影响。BM 插件即用 `exclude_selector="div.bbm-cta-card, div.bbm-share"`，实测正文 6598 词且不含 Vital 5 营销卡与分享按钮。
+- **3. 两个独立站点插件（`sites/learning_scientists/`、`sites/barbell_medicine/`，均新增）**
+  - `manifest.yaml`：`mode: full`、`proxy_mode: inherit`、`workers: [graph]`、`capabilities: [http, rate_limit, retry]`、`external_bins: []`、`rate_limit.requests_per_minute: 12` / `max_concurrency: 1`、`export.entry_worker: graph` / `entry_action: crawl`、**`schedules: []`（硬约束）**；`domain_tag` 分别为 `learning_execution` 与 `fitness_health`。
+  - 统一 action `crawl` 为发现与派单：`payload.limit` 默认 5，`payload.offset` 游标；LS 解析 Sitemap（去重、过滤非文章页），BM 按 `X-WP-TotalPages` 翻页拉 WP REST 并去重过滤；每批只派生 `limit` 个 `fetch_article` 任务（`worker_type=graph`、`target_url`、稳定 `idempotency_key = entity_key = "<site_id>:article:<规范化URL>"`，优先级 40），若还有剩余则派生下一批 continuation `crawl` 任务（带 `offset=offset+limit`、稳定 key、优先级 45）。重复运行或任务重入时，已完成文章任务由 `TaskStore.enqueue(dedupe_succeeded=True)` 自动跳过，**不重复请求正文页**；`entity_latest` + 确定性 `record_id`（`uuid5`）与 `content_hash` 防止重复入库。
+  - `fetch_article`：拉取正文页（`ctx.http.get(..., impersonate="chrome")`，自动继承全局代理与限速/重试/熔断），显式校验正文容器存在，提取 `title`/`url`/`content_markdown`/`domain_tag`/`author`/`published_at`（统一 `YYYY-MM-DD`）/`section_path`（分类）/`lang="en"`/`word_count`/`extra`，严格对齐 `article.item`；内容容器缺失或 `word_count < 100`（如 LS 短公告）返回 0 记录并附带 `EventSpec` 说明，不做静默脏入库。
+  - 站点代码通过惰性 `importlib` 复用 `yggdrasil.capabilities.markdown` 的 `html_to_markdown`/`count_words`（保持单一实现，同时避免在 sites 生产代码引入静态跨层 import 触发 AST 审计）。
+  - 说明：`ygg site test <site>` 单任务预览只会执行入口 `crawl` 派单（临时隔离库下记录数为 0，属两阶段任务模型预期）；真实记录请用 `run_corpus.ps1` 连续跑任务链观察。
+- **4. 测试与验证**
+  - 新增 `sites/learning_scientists/tests/test_learning_scientists.py` 与 `sites/barbell_medicine/tests/test_barbell_medicine.py`（共 16 项，全离线 `FakeHTTPTransport`，零真实网络）：manifest 契约（含 `schedules == []`、代理/限速/入口 action）、Sitemap/WP REST 列表发现分页去重与噪声过滤、默认 `limit=5` 截断/游标续批/幂等 key 稳定、`article.item` 字段与元数据、`content_markdown` 干净度（无导航/页脚/分享/评论/CTA 营销卡）、`word_count == count_words > 0`、短公告与无正文容器跳过；并各含 1 个 `GraphWorker` + 临时 SQLite 端到端断点续传测试（首次跑完任务链生成记录，二次重跑仅执行 discovery、正文页调用次数不增、记录数不增）。
+  - 实弹冒烟（临时上下文未写库）：经真实 `HTTPClient`（`impersonate="chrome"` + 代理）两站 `crawl` 均成功发现，BM 抽篇提取 6598 词/营养分类/作者与日期正确，LS 首篇短公告被正确跳过。
+  - `ygg docs sync` 已运行（`docs/SITES_CATALOG.md` 更新为 14 个 manifest，`CLI_REFERENCE.md` unchanged）；`ygg docs sync --check` 通过；`ruff check src sites tests` → **All checks passed!**；全量 `pytest -q` → **390 passed, 1 warning**（唯一 warning 仍为 Starlette TestClient httpx 上游弃用提示；新增 16 项全过，含 AST 架构审计与 `ygg-export` 黑盒冒烟）。
+  - 仅改动允许范围：新增 `sites/learning_scientists/**`、`sites/barbell_medicine/**`，最小修改 `src/yggdrasil/capabilities/markdown.py`，自动更新 `docs/SITES_CATALOG.md` 与 `HANDOFF.md`；未触碰其他既有插件/核心流程/`.ygg_data/`，未执行 `git commit`。
+- **5. 用户本机实弹验收建议**
+  1. 激活 Conda `Yggdrasil` 环境后运行 `.\scripts\run_corpus.ps1 -Site barbell_medicine -Limit 5`（脚本默认走代理 `http://127.0.0.1:7897`、`YGG_DATA_DIR=.ygg_corpus`）；再运行一次同命令，确认只新增后续文章、不重复请求已抓正文页；可用 `-Stats` / `ygg storage stats` 查看记录。
+  2. 对 `learning_scientists` 重复上述命令：首篇 2026-12-15 为 57 词短公告会被跳过并记 Event，随后正常产出 Digest 等文章；连续运行观察游标续批。
+  3. 验收满意后再明确授权 Git 提交。
 
 ## Slice 11A Completion Record（长文语料底：HTML→Markdown、`article.item` 契约、`.ygg_corpus` 隔离入口）
 - **1. 轻量 HTML→Markdown 能力（`src/yggdrasil/capabilities/markdown.py` 新增）**

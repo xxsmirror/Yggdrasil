@@ -3,16 +3,18 @@
 > **由 `ygg docs sync` 自动生成，勿手改**。站点事实来自 `sites/*/manifest.yaml`，存储策略来自
 > `src/yggdrasil/storage/policy.py`。修改后请运行 `ygg docs sync` 更新。
 
-## 站点清单（共 12 个 `manifest.yaml`）
+## 站点清单（共 14 个 `manifest.yaml`）
 
 | site_id | mode | proxy_mode | workers | requests_per_minute | 定时 actions | 周期 |
 | --- | --- | --- | --- | --- | --- | --- |
 | `_template` | `lite` | `inherit` | watch | 30 | - | - |
 | `bangumi_rank` | `lite` | `inherit` | watch | 10 | `poll`（watch） | 86400s（1 天） |
+| `barbell_medicine` | `full` | `inherit` | graph | 12 | - | - |
 | `bilibili` | `full` | `direct` | watch | 10 | `poll_popular`（watch）<br>`poll_ranking`（watch） | 86400s（1 天）<br>86400s（1 天） |
 | `douban_rank` | `full` | `direct` | watch | 6 | `poll_book`（watch）<br>`poll_movie`（watch） | 86400s（1 天）<br>86400s（1 天） |
 | `github_trending` | `lite` | `inherit` | watch | 30 | `poll`（watch） | 21600s（6 小时） |
 | `hackernews_ranks` | `full` | `inherit` | watch | 30 | `poll_top`（watch）<br>`poll_best`（watch） | 1800s（30 分钟）<br>7200s（2 小时） |
+| `learning_scientists` | `full` | `inherit` | graph | 12 | - | - |
 | `steam` | `full` | `inherit` | watch | 20 | `poll_top_sellers`（watch）<br>`poll_specials`（watch） | 86400s（1 天）<br>86400s（1 天） |
 | `target_dynamic_browser` | `full` | `inherit` | graph | 30 | - | - |
 | `target_media_pipeline` | `full` | `inherit` | graph, media | 1000 | - | - |

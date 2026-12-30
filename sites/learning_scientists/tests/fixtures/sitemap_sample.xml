@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:image="http://www.google.com/schemas/sitemap-image/1.1" xmlns:xhtml="http://www.w3.org/1999/xhtml" xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
+<url>
+    <loc>https://www.learningscientists.org/blog</loc>
+    <changefreq>daily</changefreq>
+    <priority>0.75</priority>
+    <lastmod>2026-12-15</lastmod>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/1548370481947-ISTW5KAYF2EFWHTTTFR1/Logo_Twitteresize.jpg</image:loc>
+      <image:title>Learning Scientists Blog</image:title>
+    </image:image>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/2026/12/15</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-12-17</lastmod>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/12-11</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-12-11</lastmod>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/fc818169-ba3b-4ec3-9409-a41391911b56/pexels-katerina-holmes-5905903.jpg</image:loc>
+      <image:title>Learning Scientists Blog - Digest #187 Self-Regulated Learning</image:title>
+      <image:caption>Image by Katerina Holmes from Pexels</image:caption>
+    </image:image>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/2026/11/26</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-11-26</lastmod>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/4cd06b31-0c97-43b2-9f79-0a492cd6d0a9/forgetting+curve+spaced+practice.png</image:loc>
+      <image:title>Learning Scientists Blog - This Thanksgiving, Be Thankful for Forgetting</image:title>
+      <image:caption>These curves are a simulation, not real data. They illustrate the general pattern reported in research on forgetting and spacing (Ebbinghaus, 1885/1913; Cepeda et al., 2006): memories fade over time, retrieving them brings them back, and each retrieval slows forgetting. The specific values were chosen for illustration and are not predictions.</image:caption>
+    </image:image>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/2026/11/11</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-11-13</lastmod>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/d4f81a7c-f432-4b4e-9dfc-886a39ea947b/PXL_20261109_234331224%7E2%281%29.jpg</image:loc>
+      <image:title>Learning Scientists Blog - Benefits of Exercise for Cognition</image:title>
+      <image:caption>My dog, Oden, who reminds me to go for walks every day.</image:caption>
+    </image:image>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/2026/11/6-1</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-11-06</lastmod>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/2b6d95a5-deae-449c-b8a4-ce8eead66a74/pexels-silverkblack-39190532.jpg</image:loc>
+      <image:title>Learning Scientists Blog - Integrating Experiential Learning Into The Curriculum and Call For Collaboration</image:title>
+      <image:caption>Image by Vitaly Gariev on Pexels</image:caption>
+    </image:image>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/2026/10/29-1</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-10-29</lastmod>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/d029cb60-e1f0-4d79-94c4-9bdfd277471d/Ryan00003.jpg</image:loc>
+      <image:title>Learning Scientists Blog - GUEST POST: Premature Cognitive Offloading: The Developmental Blind Spot in K-12 AI Integration</image:title>
+    </image:image>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/734dc134-2d01-4c91-b82a-1a17d59e1b62/pexels-zen-chung-5538324.jpg</image:loc>
+      <image:title>Learning Scientists Blog - GUEST POST: Premature Cognitive Offloading: The Developmental Blind Spot in K-12 AI Integration</image:title>
+      <image:caption>Image from Zen Chung on Pexels</image:caption>
+    </image:image>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/1531303947678-17CXH3Z5VGBPUOEW3PVJ/guest+blog.png</image:loc>
+      <image:title>Learning Scientists Blog - GUEST POST: Premature Cognitive Offloading: The Developmental Blind Spot in K-12 AI Integration</image:title>
+    </image:image>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/2026/10/22-1</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-10-22</lastmod>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/7fbe8511-5484-4099-8404-d7a039f61bc2/pexels-adult-1850268.jpg</image:loc>
+      <image:title>Learning Scientists Blog - Wellness and Learning</image:title>
+      <image:caption>Image by Pexels on Pixabay</image:caption>
+    </image:image>
+    <image:image>
+      <image:loc>https://images.squarespace-cdn.com/content/v1/56acc1138a65e2a286012c54/1f748774-729d-45be-87cb-b746fb22f080/alexas_fotos-kermit-3657139.jpg</image:loc>
+      <image:title>Learning Scientists Blog - Wellness and Learning</image:title>
+      <image:caption>Image by Alexa on Pixabay</image:caption>
+    </image:image>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/2026/10/15</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+    <lastmod>2026-10-16</lastmod>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/tag/mental+health</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+  </url>
+<url>
+    <loc>https://www.learningscientists.org/blog/category/Digests</loc>
+    <changefreq>monthly</changefreq>
+    <priority>0.5</priority>
+  </url>
+</urlset>

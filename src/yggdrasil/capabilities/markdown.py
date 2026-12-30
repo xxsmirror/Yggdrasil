@@ -132,6 +132,7 @@ class _Node:
     children: list[_Node] = field(default_factory=list)
     parent: _Node | None = None
     text: str | None = None
+    excluded: bool = False
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,8 @@ def _is_tex_encoding(encoding: str) -> bool:
 def _is_noise(node: _Node) -> bool:
     if node.tag == "#text":
         return False
+    if node.excluded:
+        return True
     if node.tag == "script":
         return _math_script_mode(node.attrs.get("type", "")) is None
     return node.tag in _NOISE_TAGS
@@ -340,6 +343,25 @@ def _find_first(root: _Node, predicate) -> _Node | None:
         if found is not None:
             return found
     return None
+
+
+def _mark_excluded(root: _Node, exclude_selector: str | None) -> None:
+    """Flag nodes matching ``exclude_selector`` as noise before rendering."""
+    if not exclude_selector:
+        return
+    chains = _parse_selector(exclude_selector)
+    if not chains:
+        return
+
+    def walk(node: _Node) -> None:
+        if node.tag not in ("#root", "#text"):
+            if any(_matches_chain(node, chain) for chain in chains):
+                node.excluded = True
+                return
+        for child in node.children:
+            walk(child)
+
+    walk(root)
 
 
 def _find_content_root(root: _Node, content_selector: str | None) -> _Node:
@@ -819,6 +841,7 @@ def html_to_markdown(
     *,
     base_url: str | None = None,
     content_selector: str | None = None,
+    exclude_selector: str | None = None,
 ) -> str:
     """Convert an HTML document/fragment into clean Markdown.
 
@@ -833,12 +856,17 @@ def html_to_markdown(
         descendant combinations) pointing at the article body container. When
         omitted (or unmatched) ``<article>`` / ``<main>`` / ``<body>`` are tried
         in order.
+    exclude_selector:
+        Optional simple CSS selector (same syntax) marking in-article noise
+        containers (share bars, promo CTA cards, newsletter boxes) to drop
+        before rendering.
     """
     if not html or not html.strip():
         return ""
     builder = _DOMBuilder()
     builder.feed(html)
     builder.close()
+    _mark_excluded(builder.root, exclude_selector)
     target = _find_content_root(builder.root, content_selector)
     ctx = _RenderContext(base_url=base_url)
     if target.tag == "#root":
