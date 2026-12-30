@@ -6,6 +6,7 @@ env/
 .env.*
 !.env.example
 .ygg_data/
+.ygg_corpus/
 
 # Python
 __pycache__/
