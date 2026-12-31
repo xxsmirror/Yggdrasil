@@ -10,23 +10,52 @@ functions (rather than a shared ``BaseCrawler`` god-class) follows
 
 from __future__ import annotations
 
+import logging
+import threading
 import uuid
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from yggdrasil.capabilities.retry import NonRetryableError
+from yggdrasil.capabilities.retry import CircuitOpenError, NonRetryableError
 from yggdrasil.contracts.artifact import Artifact
 from yggdrasil.contracts.capabilities import GatedCapabilityContext
-from yggdrasil.contracts.errors import CapabilityNotDeclaredError, ContractViolationError
+from yggdrasil.contracts.errors import (
+    CapabilityNotDeclaredError,
+    ContractViolationError,
+    LeaseOwnershipError,
+)
 from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.plugin import PluginResult, TaskSpec
 from yggdrasil.contracts.record import Record
 from yggdrasil.contracts.task import Task
 from yggdrasil.storage.artifact_store import ArtifactStore
-from yggdrasil.storage.record_store import EventStore, RecordStore
+from yggdrasil.storage.record_store import (
+    EventStore,
+    RecordStore,
+    sanitize_error_message,
+)
 from yggdrasil.storage.task_store import TaskStore
+
+logger = logging.getLogger(__name__)
+
+# Upper bound on derived tasks produced by a single execution (runaway guard).
+MAX_NEXT_TASKS_PER_EXECUTION = 1000
+
+# Exceptions that indicate a programming / contract bug: retrying cannot help,
+# so they are dead-lettered immediately to expose the root cause.
+NON_RETRYABLE_PROGRAMMING_ERRORS: tuple[type[BaseException], ...] = (
+    TypeError,
+    KeyError,
+    AttributeError,
+    ValueError,
+    NameError,
+    ImportError,
+    IndexError,
+    SyntaxError,
+    ZeroDivisionError,
+)
 
 
 def new_id(prefix: str = "") -> str:
@@ -41,6 +70,124 @@ def utc_now(now: datetime | None = None) -> datetime:
     if now.tzinfo is None:
         return now.replace(tzinfo=UTC)
     return now.astimezone(UTC)
+
+
+class LeaseHeartbeat:
+    """Background lease-renewal heartbeat shared by long-running workers.
+
+    Long tasks (slow network reads, heavy parsing) may exceed the default
+    60-second lease TTL. This helper periodically renews the lease on a daemon
+    thread while the handler runs, using its own SQLite connection so the
+    worker's primary connection stays single-threaded. Losing ownership stops
+    the heartbeat cleanly instead of crashing the worker pool.
+    """
+
+    def __init__(
+        self,
+        task_store: TaskStore,
+        task: Task,
+        lease_owner: str,
+        *,
+        extend_seconds: int,
+        interval_seconds: float,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self._task_store = task_store
+        self._task = task
+        self._lease_owner = lease_owner
+        self._extend_seconds = int(extend_seconds)
+        self._interval = max(0.01, float(interval_seconds))
+        self._clock = clock
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+        self._lost_ownership = False
+        self.renewals = 0
+
+    @property
+    def lost_ownership(self) -> bool:
+        """True when a renewal was fenced because another owner took the lease."""
+        with self._lock:
+            return self._lost_ownership
+
+    def _now(self) -> datetime:
+        if self._clock is not None:
+            return utc_now(self._clock())
+        return datetime.now(UTC)
+
+    def _renew_once(self, store: TaskStore) -> bool:
+        try:
+            store.renew_lease(
+                self._task.task_id,
+                self._lease_owner,
+                self._extend_seconds,
+                now=self._now(),
+            )
+            return True
+        except LeaseOwnershipError as exc:
+            with self._lock:
+                self._lost_ownership = True
+            logger.warning(
+                "lease heartbeat lost ownership for task %s: %s",
+                self._task.task_id,
+                exc,
+            )
+            return False
+        except Exception as exc:  # noqa: BLE001 - heartbeat must never kill the worker
+            logger.warning(
+                "lease heartbeat renewal failed for task %s: %s: %s",
+                self._task.task_id,
+                type(exc).__name__,
+                exc,
+            )
+            return True
+
+    def _run(self) -> None:
+        store: TaskStore = self._task_store
+        owned_store: TaskStore | None = None
+        db_path = getattr(self._task_store, "db_path", None)
+        if db_path is not None:
+            try:
+                owned_store = TaskStore(db_path)
+                store = owned_store
+            except Exception:  # noqa: BLE001 - fall back to injected store
+                owned_store = None
+                store = self._task_store
+        try:
+            while not self._stop_event.wait(self._interval):
+                if not self._renew_once(store):
+                    break
+                self.renewals += 1
+        finally:
+            if owned_store is not None:
+                try:
+                    owned_store.close()
+                except Exception:  # noqa: BLE001 - closing a dead connection is a no-op
+                    pass
+
+    def start(self) -> LeaseHeartbeat:
+        """Start the daemon heartbeat thread (idempotent)."""
+        if self._thread is None:
+            self._thread = threading.Thread(
+                target=self._run,
+                name=f"ygg-lease-{self._task.task_id[:8]}",
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def stop(self, timeout: float = 5.0) -> None:
+        """Stop the heartbeat and wait for its thread to exit (idempotent)."""
+        self._stop_event.set()
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=timeout)
+
+    def __enter__(self) -> LeaseHeartbeat:
+        return self.start()
+
+    def __exit__(self, *exc: object) -> None:
+        self.stop()
 
 
 def execute_plugin(
@@ -193,6 +340,11 @@ def persist_plugin_result(
     :func:`persist_plugin_artifacts`.
     """
     ts = utc_now(now)
+    if len(result.next_tasks) > MAX_NEXT_TASKS_PER_EXECUTION:
+        raise ContractViolationError(
+            f"task {task.task_id!r} derived {len(result.next_tasks)} next_tasks, "
+            f"exceeding the per-execution limit of {MAX_NEXT_TASKS_PER_EXECUTION}"
+        )
     if artifact_store is not None and result.artifacts:
         persist_plugin_artifacts(
             result.artifacts,
@@ -213,13 +365,24 @@ def persist_plugin_result(
 def classify_error(exc: BaseException) -> bool:
     """Return ``True`` when an exception is worth retrying.
 
-    Non-retryable: HTTP 404 (:class:`NonRetryableError`), undeclared-capability
-    access, and contract violations (programming errors that retrying will not
-    fix). Everything else (network blips, 429/5xx, transient plugin errors) is
-    treated as retryable.
+    Non-retryable: HTTP 404/401/403 (:class:`NonRetryableError`), undeclared
+    capability access, contract violations, lease ownership conflicts and
+    obvious programming errors (``TypeError``/``KeyError``/``ValueError`` ...)
+    whose root cause retrying will never fix. :class:`CircuitOpenError` is
+    explicitly non-crashing and retried with controlled backoff; everything
+    else (network blips, 429/5xx, transient plugin errors) is retryable.
     """
+    if isinstance(exc, CircuitOpenError):
+        return True
     return not isinstance(
-        exc, (NonRetryableError, CapabilityNotDeclaredError, ContractViolationError)
+        exc,
+        (
+            NonRetryableError,
+            CapabilityNotDeclaredError,
+            ContractViolationError,
+            LeaseOwnershipError,
+            *NON_RETRYABLE_PROGRAMMING_ERRORS,
+        ),
     )
 
 
@@ -260,10 +423,18 @@ def mark_failed_safe(
     saved by the failed attempt are marked ``diagnostic`` so GC keeps them
     longer for debugging. Omitting them preserves legacy behavior exactly.
     """
-    message = f"{type(exc).__name__}: {exc}"
-    task_store.mark_failed(
-        task.task_id, lease_owner, message, retryable=classify_error(exc), now=now
-    )
+    message = sanitize_error_message(exc)
+    try:
+        task_store.mark_failed(
+            task.task_id, lease_owner, message, retryable=classify_error(exc), now=now
+        )
+    except LeaseOwnershipError as exc:
+        logger.warning(
+            "lease ownership lost for task %s; failure not recorded: %s",
+            task.task_id,
+            exc,
+        )
+        return
     if artifact_store is not None and storage_uris:
         mark_artifacts_diagnostic(artifact_store, storage_uris)
 
@@ -279,8 +450,15 @@ def _enqueue_spec(
 
     ``parent_task_id`` is always set to the producing task's id so traversal
     lineage is preserved; ``dedupe_succeeded=True`` prevents re-crawling pages that
-    already succeeded (loop prevention).
+    already succeeded (loop prevention). Cross-site derivation is rejected with
+    :class:`ContractViolationError` so a plugin can never enqueue work into
+    another site's namespace.
     """
+    if spec.site_id != parent_task.site_id:
+        raise ContractViolationError(
+            f"TaskSpec site_id {spec.site_id!r} does not match parent task site_id "
+            f"{parent_task.site_id!r}"
+        )
     full = Task(
         task_id=new_id(),
         site_id=spec.site_id,

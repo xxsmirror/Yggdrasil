@@ -16,18 +16,22 @@ enqueues it — demonstrating cross-workshop dispatch purely through the
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.capabilities.retry import NonRetryableError
 from yggdrasil.contracts.artifact import Artifact
+from yggdrasil.contracts.errors import LeaseOwnershipError
 from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.plugin import SiteManifest, TaskSpec
 from yggdrasil.contracts.record import Record
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import load_and_assemble
 from yggdrasil.runtime.workers._dispatch import (
+    LeaseHeartbeat,
     _enqueue_spec,
     execute_plugin,
     mark_artifacts_diagnostic,
@@ -40,6 +44,8 @@ from yggdrasil.runtime.workers._dispatch import (
 from yggdrasil.storage.artifact_store import ArtifactStore
 from yggdrasil.storage.record_store import EventStore, RecordStore
 from yggdrasil.storage.task_store import TaskStore
+
+logger = logging.getLogger(__name__)
 
 
 def _coerce_bool(value: Any, default: bool = False) -> bool:
@@ -76,6 +82,7 @@ class WatchWorker:
         sleeper: Any | None = None,
         lease_owner: str | None = None,
         lease_ttl_seconds: int = 60,
+        lease_renew_seconds: float | None = None,
         site_id: str | None = None,
     ) -> None:
         self._task_store = task_store
@@ -89,8 +96,25 @@ class WatchWorker:
         self._site_id = site_id
         self._lease_owner = lease_owner or f"watch-{new_id()}"
         self._lease_ttl = lease_ttl_seconds
+        self._lease_renew_interval = (
+            float(lease_renew_seconds)
+            if lease_renew_seconds is not None
+            else max(1.0, lease_ttl_seconds / 3.0)
+        )
         self.last_artifacts: list[Artifact] = []
         self._current_artifact_uris: list[str] = []
+
+    def _start_heartbeat(self, task: Task) -> LeaseHeartbeat:
+        """Start background lease renewal for long-running tasks (H1)."""
+        heartbeat = LeaseHeartbeat(
+            self._task_store,
+            task,
+            self._lease_owner,
+            extend_seconds=self._lease_ttl,
+            interval_seconds=self._lease_renew_interval,
+            clock=self._clock,
+        )
+        return heartbeat.start()
 
     def _save_with_diff(
         self,
@@ -216,6 +240,7 @@ class WatchWorker:
         now: datetime,
         *,
         fixed_now: datetime | None = None,
+        heartbeat: LeaseHeartbeat | None = None,
     ) -> None:
         """Execute one claimed watch task end-to-end with diff-aware saving."""
         self.last_artifacts = []
@@ -232,6 +257,12 @@ class WatchWorker:
         lite_artifact: Artifact | None = None
         if manifest.mode == "lite":
             resp = ctx.http.get(task.target_url or "")  # type: ignore[union-attr]
+            if not resp.ok:
+                # Never persist a 401/403 anti-bot page or other non-2xx body as
+                # a healthy snapshot (M3).
+                raise NonRetryableError(
+                    f"HTTP {resp.status_code} for {task.target_url or resp.url}"
+                )
             raw = resp.content
             lite_artifact = self._artifact_store.save(
                 artifact_id=new_id(),
@@ -307,6 +338,8 @@ class WatchWorker:
             done_at = fixed_now
         else:
             done_at = utc_now(None)
+        if heartbeat is not None:
+            heartbeat.stop()
         self._task_store.mark_succeeded(task.task_id, self._lease_owner, now=done_at)
 
     def run_once(self, now: datetime | None = None) -> Task | None:
@@ -322,8 +355,15 @@ class WatchWorker:
         if task is None:
             return None
         fixed_now = utc_now(now) if now is not None else None
+        heartbeat = self._start_heartbeat(task)
         try:
-            self._process(task, ts, fixed_now=fixed_now)
+            self._process(task, ts, fixed_now=fixed_now, heartbeat=heartbeat)
+        except LeaseOwnershipError as exc:
+            logger.warning(
+                "watch task %s lease lost; abandoning result: %s",
+                task.task_id,
+                exc,
+            )
         except Exception as exc:  # noqa: BLE001 - classified & recorded below
             mark_failed_safe(
                 self._task_store,
@@ -334,6 +374,8 @@ class WatchWorker:
                 artifact_store=self._artifact_store,
                 storage_uris=self._current_artifact_uris,
             )
+        finally:
+            heartbeat.stop()
         return task
 
     def run_until_empty(

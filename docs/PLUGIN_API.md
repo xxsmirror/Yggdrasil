@@ -80,7 +80,7 @@ export:                      # 必填，商业拆包与默认入口配置
 schedules:                   # 可选，默认 []；无状态定时发条规则
   - action: poll_book        # 自定义 action 名（对应 connector 路由）
     worker: watch            # watch | graph | media
-    interval_seconds: 86400  # >= 10 秒；幂等键 sched:{site_id}:{action}:{int(now)//interval}
+    interval_seconds: 86400  # >= 10 秒；幂等键 sched:{site_id}:{action}:{worker}:{interval}:{params_hash}:{int(now)//interval}
     target_url: "https://book.douban.com/chart"   # 可选
     params: {board: book_chart}                  # 可选，轻量参数（勿塞大段 HTML）
     priority: 50             # 0..100，越小越优先

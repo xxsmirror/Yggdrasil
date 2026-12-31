@@ -393,7 +393,8 @@ def test_shared_circuit_breaker_state_across_threads(tmp_path: Path) -> None:
         limiter_registry=registry,
         now=now,
     )
-    assert first == PoolStats(processed=2, succeeded=2, failed=0)
+    # M3: 403 is no longer a successful fetch -> both tasks fail non-retryably.
+    assert first == PoolStats(processed=2, succeeded=0, failed=2)
     assert hits == 2
     assert (
         registry.get("breaker_site", RateLimit(requests_per_minute=6000, max_concurrency=4))

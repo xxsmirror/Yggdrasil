@@ -147,6 +147,15 @@ class _Math:
 @dataclass(frozen=True)
 class _RenderContext:
     base_url: str | None = None
+    depth: int = 0
+
+    def child(self) -> _RenderContext:
+        """Return a context one tree level deeper (for recursion guards)."""
+        return _RenderContext(base_url=self.base_url, depth=self.depth + 1)
+
+
+# Explicit recursion guard for pathological deeply nested HTML (e.g. 2000 divs).
+MAX_RENDER_DEPTH = 80
 
 
 def _math_script_mode(type_attr: str) -> str | None:
@@ -335,16 +344,19 @@ def _matches_chain(
 
 
 def _find_first(root: _Node, predicate) -> _Node | None:
-    if root.tag not in ("#root", "#text") and _is_noise(root):
-        return None
-    if root.tag not in ("#root", "#text") and predicate(root):
-        return root
-    for child in root.children:
-        if child.tag == "#text":
-            continue
-        found = _find_first(child, predicate)
-        if found is not None:
-            return found
+    """Iterative pre-order search (safe for deeply nested documents)."""
+    stack: list[_Node] = [root]
+    while stack:
+        node = stack.pop()
+        if node.tag not in ("#root", "#text"):
+            if _is_noise(node):
+                continue
+            if predicate(node):
+                return node
+        for child in reversed(node.children):
+            if child.tag == "#text":
+                continue
+            stack.append(child)
     return None
 
 
@@ -356,15 +368,14 @@ def _mark_excluded(root: _Node, exclude_selector: str | None) -> None:
     if not chains:
         return
 
-    def walk(node: _Node) -> None:
+    stack: list[_Node] = [root]
+    while stack:
+        node = stack.pop()
         if node.tag not in ("#root", "#text"):
             if any(_matches_chain(node, chain) for chain in chains):
                 node.excluded = True
-                return
-        for child in node.children:
-            walk(child)
-
-    walk(root)
+                continue
+        stack.extend(reversed(node.children))
 
 
 def _find_content_root(root: _Node, content_selector: str | None) -> _Node:
@@ -389,26 +400,45 @@ def _find_content_root(root: _Node, content_selector: str | None) -> _Node:
 
 
 def _raw_text(node: _Node) -> str:
+    """Iteratively collect raw text under ``node`` (safe for deep nesting)."""
     if node.tag == "#text":
         return node.text or ""
     if _is_noise(node):
         return ""
     if node.tag == "br":
         return "\n"
-    return "".join(_raw_text(child) for child in node.children)
+    parts: list[str] = []
+    stack: list[_Node] = list(reversed(node.children))
+    while stack:
+        current = stack.pop()
+        if current.tag == "#text":
+            parts.append(current.text or "")
+            continue
+        if _is_noise(current):
+            continue
+        if current.tag == "br":
+            parts.append("\n")
+            continue
+        stack.extend(reversed(current.children))
+    return "".join(parts)
 
 
 def _find_tex_annotation(node: _Node) -> str | None:
-    if node.tag == "annotation" and _is_tex_encoding(node.attrs.get("encoding", "")):
-        text = _raw_text(node).strip()
-        if text:
-            return text
-    for child in node.children:
-        if child.tag == "#text" or _is_noise(child):
-            continue
-        found = _find_tex_annotation(child)
-        if found:
-            return found
+    """Iterative search for a KaTeX/MathML TeX annotation."""
+    stack: list[_Node] = [node]
+    while stack:
+        current = stack.pop()
+        if (
+            current.tag == "annotation"
+            and _is_tex_encoding(current.attrs.get("encoding", ""))
+        ):
+            text = _raw_text(current).strip()
+            if text:
+                return text
+        for child in reversed(current.children):
+            if child.tag == "#text" or _is_noise(child):
+                continue
+            stack.append(child)
     return None
 
 
@@ -552,6 +582,8 @@ def _render_inline_node(node: _Node, ctx: _RenderContext) -> str:
         return _render_text(node.text or "")
     if _is_noise(node):
         return ""
+    if ctx.depth > MAX_RENDER_DEPTH:
+        return _clean_inline(_raw_text(node), breaks="space")
     math = _extract_math(node)
     if math is not None:
         return _render_math(math)
@@ -565,7 +597,7 @@ def _render_inline_node(node: _Node, ctx: _RenderContext) -> str:
         alt = node.attrs.get("alt", "")
         return f"![{alt}]({_absolute_url(src, ctx.base_url)})"
     if tag == "a":
-        inner = _render_inline_children(node, ctx)
+        inner = _render_inline_children(node, ctx.child())
         href = (node.attrs.get("href") or "").strip()
         if not href or href.lower().startswith("javascript:"):
             return inner
@@ -577,12 +609,12 @@ def _render_inline_node(node: _Node, ctx: _RenderContext) -> str:
     if tag == "code":
         return _render_inline_code(_raw_text(node))
     if tag in ("strong", "b"):
-        return _wrap_emphasis(_render_inline_children(node, ctx), "**")
+        return _wrap_emphasis(_render_inline_children(node, ctx.child()), "**")
     if tag in ("em", "i"):
-        return _wrap_emphasis(_render_inline_children(node, ctx), "*")
+        return _wrap_emphasis(_render_inline_children(node, ctx.child()), "*")
     if tag in ("del", "s", "strike"):
-        return _wrap_emphasis(_render_inline_children(node, ctx), "~~")
-    return _render_inline_children(node, ctx)
+        return _wrap_emphasis(_render_inline_children(node, ctx.child()), "~~")
+    return _render_inline_children(node, ctx.child())
 
 
 # ---------------------------------------------------------------------------
@@ -625,11 +657,11 @@ def _render_children_blocks(node: _Node, ctx: _RenderContext) -> list[str]:
             continue
         if _is_block_node(child):
             flush_inline()
-            rendered = _render_block(child, ctx)
+            rendered = _render_block(child, ctx.child())
             if rendered.strip():
                 blocks.append(rendered)
         else:
-            inline_parts.append(_render_inline_node(child, ctx))
+            inline_parts.append(_render_inline_node(child, ctx.child()))
     flush_inline()
     return blocks
 
@@ -643,6 +675,8 @@ def _parse_list_start(value: str) -> int:
 
 
 def _render_li_item(li: _Node, ctx: _RenderContext, marker: str) -> str:
+    if ctx.depth > MAX_RENDER_DEPTH:
+        return marker + _clean_inline(_raw_text(li), breaks="space")
     blocks: list[str] = []
     inline_parts: list[str] = []
     nested_lists: list[str] = []
@@ -661,17 +695,17 @@ def _render_li_item(li: _Node, ctx: _RenderContext, marker: str) -> str:
             continue
         if child.tag in ("ul", "ol"):
             flush_inline()
-            nested = _render_list(child, ctx)
+            nested = _render_list(child, ctx.child())
             if nested:
                 nested_lists.append(nested)
             continue
         if _is_block_node(child):
             flush_inline()
-            rendered = _render_block(child, ctx)
+            rendered = _render_block(child, ctx.child())
             if rendered.strip():
                 blocks.append(rendered)
             continue
-        inline_parts.append(_render_inline_node(child, ctx))
+        inline_parts.append(_render_inline_node(child, ctx.child()))
     flush_inline()
 
     indent = " " * len(marker)
@@ -693,6 +727,8 @@ def _render_li_item(li: _Node, ctx: _RenderContext, marker: str) -> str:
 
 
 def _render_list(node: _Node, ctx: _RenderContext) -> str:
+    if ctx.depth > MAX_RENDER_DEPTH:
+        return _clean_inline(_raw_text(node), breaks="newline")
     ordered = node.tag == "ol"
     index = _parse_list_start(node.attrs.get("start", "1")) if ordered else 1
     items: list[str] = []
@@ -702,7 +738,7 @@ def _render_list(node: _Node, ctx: _RenderContext) -> str:
         if child.tag != "li":
             continue
         marker = f"{index}. " if ordered else "- "
-        items.append(_render_li_item(child, ctx, marker))
+        items.append(_render_li_item(child, ctx.child(), marker))
         if ordered:
             index += 1
     return "\n".join(item for item in items if item)
@@ -741,29 +777,31 @@ def _render_code_block(node: _Node, ctx: _RenderContext) -> str:
 
 
 def _render_table(node: _Node, ctx: _RenderContext) -> str:
+    if ctx.depth > MAX_RENDER_DEPTH:
+        return _clean_inline(_raw_text(node), breaks="newline")
     rows: list[list[str]] = []
-
-    def collect(current: _Node) -> None:
-        for child in current.children:
-            if child.tag == "#text" or _is_noise(child):
-                continue
-            if child.tag == "tr":
+    stack: list[_Node] = [node]
+    while stack:
+        current = stack.pop()
+        if current is not node:
+            if current.tag == "tr":
                 cells: list[str] = []
-                for cell in child.children:
+                for cell in current.children:
                     if cell.tag not in ("td", "th"):
                         continue
                     content = _clean_inline(
-                        _render_inline_children(cell, ctx), breaks="space"
+                        _render_inline_children(cell, ctx.child()), breaks="space"
                     )
                     cells.append(content.replace("|", "\\|"))
                 if cells:
                     rows.append(cells)
-            elif child.tag == "table":
                 continue
-            else:
-                collect(child)
-
-    collect(node)
+            if current.tag == "table":
+                continue
+        for child in reversed(current.children):
+            if child.tag == "#text" or _is_noise(child):
+                continue
+            stack.append(child)
     if not rows:
         return ""
     width = max(len(row) for row in rows)
@@ -779,7 +817,9 @@ def _render_table(node: _Node, ctx: _RenderContext) -> str:
 
 
 def _render_blockquote(node: _Node, ctx: _RenderContext) -> str:
-    inner = "\n\n".join(_render_children_blocks(node, ctx))
+    if ctx.depth > MAX_RENDER_DEPTH:
+        return _clean_inline(_raw_text(node), breaks="newline")
+    inner = "\n\n".join(_render_children_blocks(node, ctx.child()))
     if not inner.strip():
         return ""
     return "\n".join(
@@ -792,32 +832,39 @@ def _render_block(node: _Node, ctx: _RenderContext) -> str:
         return _render_text(node.text or "").strip()
     if _is_noise(node):
         return ""
+    if ctx.depth > MAX_RENDER_DEPTH:
+        # Deeply nested fallback: flatten to text instead of recursing further.
+        return _clean_inline(_raw_text(node), breaks="newline")
     math = _extract_math(node)
     if math is not None:
         return _render_math(math)
     tag = node.tag
     if tag in _HEADING_TAGS:
         level = int(tag[1])
-        content = _clean_inline(_render_inline_children(node, ctx), breaks="space")
+        content = _clean_inline(
+            _render_inline_children(node, ctx.child()), breaks="space"
+        )
         return f"{'#' * level} {content}" if content else ""
     if tag == "p":
-        return _clean_inline(_render_inline_children(node, ctx), breaks="newline")
+        return _clean_inline(_render_inline_children(node, ctx.child()), breaks="newline")
     if tag == "dt":
-        content = _clean_inline(_render_inline_children(node, ctx), breaks="space")
+        content = _clean_inline(
+            _render_inline_children(node, ctx.child()), breaks="space"
+        )
         return f"**{content}**" if content else ""
     if tag in ("ul", "ol"):
-        return _render_list(node, ctx)
+        return _render_list(node, ctx.child())
     if tag == "li":
-        return _render_li_item(node, ctx, "- ")
+        return _render_li_item(node, ctx.child(), "- ")
     if tag == "blockquote":
-        return _render_blockquote(node, ctx)
+        return _render_blockquote(node, ctx.child())
     if tag == "pre":
         return _render_code_block(node, ctx)
     if tag == "table":
-        return _render_table(node, ctx)
+        return _render_table(node, ctx.child())
     if tag == "hr":
         return "---"
-    return "\n\n".join(_render_children_blocks(node, ctx))
+    return "\n\n".join(_render_children_blocks(node, ctx.child()))
 
 
 def _collapse_blank_lines(text: str) -> str:

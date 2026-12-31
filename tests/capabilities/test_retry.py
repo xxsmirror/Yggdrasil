@@ -165,6 +165,76 @@ def test_breaker_success_resets_counter() -> None:
     assert breaker.state is CircuitState.CLOSED  # never reached threshold
 
 
+def test_breaker_transport_failure_status_none_counts_as_failure() -> None:
+    """M1: transport exceptions (status=None) are failures, not resets."""
+    clock = FakeClock()
+    breaker = CircuitBreaker(threshold=2, cooldown_seconds=5.0, clock=clock)
+    breaker.record_result(status=None)
+    assert breaker.state is CircuitState.CLOSED
+    breaker.record_result(status=None)
+    assert breaker.state is CircuitState.OPEN
+
+
+def test_breaker_half_open_transport_failure_reopens_and_clears_probe() -> None:
+    """M1: failed HALF_OPEN probe must re-OPEN and free the probe flag."""
+    clock = FakeClock()
+    breaker = CircuitBreaker(threshold=1, cooldown_seconds=5.0, clock=clock)
+    breaker.record_result(status=None)
+    assert breaker.state is CircuitState.OPEN
+    clock.advance(5.0)
+    assert breaker.state is CircuitState.HALF_OPEN
+    breaker.before_request()  # probe admitted
+    breaker.record_result(status=None)  # transport failure during probe
+    assert breaker.state is CircuitState.OPEN
+    assert breaker._half_open_probe_in_flight is False
+    clock.advance(5.0)
+    breaker.before_request()  # new probe allowed after cooldown
+    breaker.record_result(status=200)
+    assert breaker.state is CircuitState.CLOSED
+
+
+def test_retry_execute_brackets_each_attempt_and_releases_before_sleep() -> None:
+    events: list[str] = []
+    calls = {"n": 0}
+
+    def func() -> str:
+        calls["n"] += 1
+        events.append(f"attempt-{calls['n']}")
+        if calls["n"] == 1:
+            raise RetryableError("503")
+        return "ok"
+
+    policy = RetryPolicy(
+        max_attempts=2,
+        base_delay=1.0,
+        sleeper=lambda seconds: events.append(f"sleep-{seconds}"),
+    )
+    result = policy.execute(
+        func,
+        before_attempt=lambda: events.append("before"),
+        after_attempt=lambda: events.append("after"),
+    )
+    assert result == "ok"
+    assert events == ["before", "attempt-1", "after", "sleep-1.0", "before", "attempt-2", "after"]
+
+
+def test_retry_before_attempt_error_skips_after_attempt() -> None:
+    events: list[str] = []
+    policy = RetryPolicy(max_attempts=2, sleeper=lambda _s: events.append("sleep"))
+
+    def before() -> None:
+        events.append("before")
+        raise CircuitOpenError("open")
+
+    with pytest.raises(CircuitOpenError):
+        policy.execute(
+            lambda: events.append("func") or "ok",
+            before_attempt=before,
+            after_attempt=lambda: events.append("after"),
+        )
+    assert events == ["before"]
+
+
 def test_retry_policy_default_sleeper_is_real_time_sleep() -> None:
     policy = RetryPolicy()
     assert policy._sleeper is time.sleep

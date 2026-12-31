@@ -21,7 +21,7 @@ import httpx
 import pytest
 
 from yggdrasil.capabilities.http import HTTPClient
-from yggdrasil.capabilities.retry import CircuitOpenError
+from yggdrasil.capabilities.retry import CircuitOpenError, NonRetryableError
 from yggdrasil.contracts.errors import LeaseOwnershipError
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.workers.graph import GraphWorker
@@ -350,10 +350,13 @@ def test_drill5_repeated_403_trips_breaker_and_fast_fails() -> None:
         breaker={"threshold": 3, "cooldown_seconds": 60.0},
     )
     try:
-        client.get("https://breaker.test/a")
-        client.get("https://breaker.test/b")
+        with pytest.raises(NonRetryableError):
+            client.get("https://breaker.test/a")
+        with pytest.raises(NonRetryableError):
+            client.get("https://breaker.test/b")
         assert client.breaker_state.value != "open"  # 2 failures < threshold 3
-        client.get("https://breaker.test/c")
+        with pytest.raises(NonRetryableError):
+            client.get("https://breaker.test/c")
         assert client.breaker_state.value == "open"  # tripped on the 3rd 403
 
         # Fast-fail: rejected before any network call, no retry storm.

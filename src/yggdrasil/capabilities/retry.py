@@ -102,15 +102,23 @@ class RetryPolicy:
         func: Callable[[], T],
         *,
         retryable: Callable[[Exception], bool] | None = None,
+        before_attempt: Callable[[], None] | None = None,
+        after_attempt: Callable[[], None] | None = None,
     ) -> T:
         """Run ``func``, retrying retryable failures up to ``max_attempts``.
 
         ``retryable`` classifies an exception; default treats
         :class:`NonRetryableError` as fatal and everything else as retryable.
-        Returns the first successful result or re-raises the last error.
+        ``before_attempt`` / ``after_attempt`` bracket each single attempt (used
+        by the HTTP client to acquire a fresh rate token + concurrency slot per
+        attempt and release the slot *before* any backoff sleep). Returns the
+        first successful result or re-raises the last error.
         """
         last_exc: Exception | None = None
         for attempt in range(1, self._max_attempts + 1):
+            if before_attempt is not None:
+                before_attempt()
+            delay: float | None = None
             try:
                 return func()
             except NonRetryableError:
@@ -121,10 +129,17 @@ class RetryPolicy:
                     raise
                 if attempt >= self._max_attempts:
                     break
-                self._sleeper(
-                    backoff_delay(attempt, base_delay=self._base_delay,
-                                   max_delay=self._max_delay, jitter=self._jitter)
+                delay = backoff_delay(
+                    attempt,
+                    base_delay=self._base_delay,
+                    max_delay=self._max_delay,
+                    jitter=self._jitter,
                 )
+            finally:
+                if after_attempt is not None:
+                    after_attempt()
+            assert delay is not None
+            self._sleeper(delay)
         assert last_exc is not None
         raise last_exc
 
@@ -193,13 +208,33 @@ class CircuitBreaker:
                     raise CircuitOpenError("circuit is half-open: probe already in flight")
                 self._half_open_probe_in_flight = True
 
-    def record_result(self, *, status: int | None, auth_failure: bool = False) -> None:
-        """Fold a response outcome into the breaker (reset or trip)."""
-        blocking = (status is not None and is_breaker_status(status)) or auth_failure
+    def record_result(
+        self,
+        *,
+        status: int | None,
+        auth_failure: bool = False,
+        failure: bool = False,
+    ) -> None:
+        """Fold a response outcome into the breaker (reset or trip).
+
+        Transport failures (``status=None``), explicit ``failure=True`` marks,
+        blocking statuses (403/429) and auth failures (401) all count as
+        failures. In ``HALF_OPEN`` any such failure re-opens the breaker (and
+        clears the in-flight probe flag); a genuine success resets to CLOSED.
+        """
+        failed = (
+            failure
+            or status is None
+            or (status is not None and is_breaker_status(status))
+            or auth_failure
+        )
         with self._lock:
-            if blocking:
+            if failed:
                 self._consecutive_failures += 1
-                if self._state is CircuitState.HALF_OPEN or self._consecutive_failures >= self._threshold:
+                if (
+                    self._state is CircuitState.HALF_OPEN
+                    or self._consecutive_failures >= self._threshold
+                ):
                     self._trip()
             else:
                 # A successful probe closes the breaker; any success resets counters.

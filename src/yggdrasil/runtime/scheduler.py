@@ -6,7 +6,7 @@ each manifest's ``schedules`` (only ``enabled=True`` rules), and derives an
 idempotent dispatch key from the current time bucket::
 
     bucket = int(now.timestamp()) // schedule.interval_seconds
-    key    = f"sched:{site_id}:{action}:{bucket}"
+    key    = f"sched:{site_id}:{action}:{worker}:{interval}:{params_hash}:{bucket}"
 
 Because :meth:`TaskStore.enqueue` deduplicates on ``idempotency_key`` (with
 ``dedupe_succeeded=True``), the same time bucket can never dispatch twice — even
@@ -19,6 +19,9 @@ tests run fully offline and deterministically (zero real ``time.sleep()``).
 
 from __future__ import annotations
 
+import hashlib
+import json
+import logging
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -32,6 +35,8 @@ from yggdrasil.storage.task_store import TaskStore
 Clock = Callable[[], datetime]
 Sleeper = Callable[[float], None]
 
+logger = logging.getLogger(__name__)
+
 
 def _default_clock() -> datetime:
     return datetime.now(UTC)
@@ -43,8 +48,34 @@ def _default_sleeper(seconds: float) -> None:
     time.sleep(seconds)
 
 
-def _idempotency_key(site_id: str, action: str, bucket: int) -> str:
-    return f"sched:{site_id}:{action}:{bucket}"
+def _params_hash(params: dict[str, Any] | None) -> str:
+    """Stable short hash of normalized schedule params."""
+    canonical = json.dumps(
+        params or {}, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:12]
+
+
+def _idempotency_key(
+    site_id: str,
+    action: str,
+    bucket: int,
+    *,
+    worker: str = "",
+    interval_seconds: int = 0,
+    params: dict[str, Any] | None = None,
+) -> str:
+    """Idempotency key covering site/action/worker/interval/params/time bucket (M11).
+
+    Including ``worker``, ``interval_seconds`` and the normalized ``params``
+    hash prevents two schedules with the same action but different params or
+    workers from silently colliding, and prevents re-dispatch when an
+    ``interval_seconds`` change shifts bucket boundaries.
+    """
+    return (
+        f"sched:{site_id}:{action}:{worker}:{interval_seconds}:"
+        f"{_params_hash(params)}:{bucket}"
+    )
 
 
 def _build_task(
@@ -60,7 +91,14 @@ def _build_task(
         action=schedule.action,
         target_url=schedule.target_url,
         params=dict(schedule.params),
-        idempotency_key=_idempotency_key(site_id, schedule.action, bucket),
+        idempotency_key=_idempotency_key(
+            site_id,
+            schedule.action,
+            bucket,
+            worker=schedule.worker,
+            interval_seconds=schedule.interval_seconds,
+            params=schedule.params,
+        ),
         priority=schedule.priority,
         next_run_at=now,
         created_at=now,
@@ -71,8 +109,8 @@ def _build_task(
 def discover_schedules(sites_dir: str | Path) -> list[tuple[str, Any]]:
     """Return ``(site_id, schedule)`` pairs for every enabled schedule.
 
-    Invalid manifests are silently skipped (never fatal), matching the CLI's
-    ``site list`` behaviour.
+    Invalid manifests are skipped (never fatal) but logged with structured
+    context (site id + exception detail) instead of silently swallowed (L3).
     """
     base = Path(sites_dir)
     out: list[tuple[str, Any]] = []
@@ -85,7 +123,19 @@ def discover_schedules(sites_dir: str | Path) -> list[tuple[str, Any]]:
             continue
         try:
             manifest = load_manifest(base, entry.name)
-        except Exception:  # noqa: BLE001, S112 - invalid sites are skipped, not fatal
+        except Exception as exc:  # noqa: BLE001 - invalid sites are skipped, not fatal
+            logger.warning(
+                "scheduler: skipping site %s due to invalid manifest: %s: %s",
+                entry.name,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+                extra={
+                    "site_id": entry.name,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                },
+            )
             continue
         for schedule in manifest.schedules:
             if schedule.enabled:

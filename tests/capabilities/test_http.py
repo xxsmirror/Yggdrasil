@@ -7,7 +7,7 @@ import pytest
 
 from tests.capabilities._helpers import FakeClock, FakeSleeper
 from yggdrasil.capabilities.http import HTTPClient, HTTPResponse, StreamedResponse
-from yggdrasil.capabilities.retry import CircuitOpenError, NonRetryableError
+from yggdrasil.capabilities.retry import CircuitOpenError, CircuitState, NonRetryableError
 
 
 def _ok_handler(request: httpx.Request) -> httpx.Response:
@@ -87,7 +87,7 @@ def test_repeated_403_trips_circuit_breaker() -> None:
     sleeper = FakeSleeper()
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(403)  # blocking, non-retryable -> returned as data
+        return httpx.Response(403)  # blocking, non-retryable -> surfaced as error (M3)
 
     client = HTTPClient(
         transport=httpx.MockTransport(handler),
@@ -95,10 +95,13 @@ def test_repeated_403_trips_circuit_breaker() -> None:
         breaker={"threshold": 3, "cooldown_seconds": 60.0},
         sleeper=sleeper,
     )
-    client.get("https://example.test/a")
-    client.get("https://example.test/b")
+    with pytest.raises(NonRetryableError):
+        client.get("https://example.test/a")
+    with pytest.raises(NonRetryableError):
+        client.get("https://example.test/b")
     assert client.breaker_state.value != "open"  # 2 failures, threshold 3
-    client.get("https://example.test/c")
+    with pytest.raises(NonRetryableError):
+        client.get("https://example.test/c")
     assert client.breaker_state.value == "open"
     with pytest.raises(CircuitOpenError):
         client.get("https://example.test/d")
@@ -263,4 +266,189 @@ def test_stream_get_impersonate_uses_curl_cffi_streaming() -> None:
     stream = client.stream_get("https://example.test/big", impersonate="chrome", chunk_size=3)
     assert stream.status_code == 200
     assert b"".join(stream.iter_chunks(3)) == b"abcdefghij"
+    client.close()
+
+
+# --------------------------------------------------------------------------
+# Slice 12C — H3 / M1 / M2 / M3 hardening
+# --------------------------------------------------------------------------
+
+
+def test_impersonate_merges_credential_and_explicit_cookies() -> None:
+    """H3: curl_cffi path must merge credential cookies with explicit ones."""
+    from yggdrasil.capabilities.auth import CredentialProvider
+
+    fake = _FakeCurlCffi(200, b"ok", {"Content-Type": "text/plain"})
+    client = HTTPClient(
+        impersonate_transport=fake,
+        credentials=CredentialProvider(cookies={"session": "abc"}),
+        retry={"max_attempts": 1},
+    )
+    client.get(
+        "https://example.test/secure",
+        impersonate="chrome",
+        cookies={"extra": "1", "session": "override"},
+    )
+    assert fake.calls[0]["cookies"] == {"session": "override", "extra": "1"}
+
+    stream = client.stream_get(
+        "https://example.test/secure",
+        impersonate="chrome",
+        cookies={"extra": "1"},
+    )
+    assert fake.calls[1]["cookies"] == {"session": "abc", "extra": "1"}
+    stream.close()
+    client.close()
+
+
+def test_stream_get_init_failure_reopens_half_open_and_releases_probe() -> None:
+    """M1/M2: stream init exception must count as failure and free the probe/slot."""
+    clock = FakeClock()
+    state = {"fail": True}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if state["fail"]:
+            raise httpx.ConnectError("boom", request=request)
+        return httpx.Response(200, content=b"ok")
+
+    client = HTTPClient(
+        transport=httpx.MockTransport(handler),
+        max_concurrency=1,
+        retry={"max_attempts": 1},
+        breaker={"threshold": 1, "cooldown_seconds": 10.0},
+        clock=clock,
+        sleeper=FakeSleeper(clock),
+    )
+    with pytest.raises(httpx.ConnectError):
+        client.get("https://example.test/a")
+    assert client.breaker_state is CircuitState.OPEN
+
+    clock.advance(11.0)
+    with pytest.raises(httpx.ConnectError):
+        client.stream_get("https://example.test/b")
+    assert client._breaker._half_open_probe_in_flight is False
+    assert client.breaker_state is CircuitState.OPEN
+    assert client._rate_limiter.concurrency._active == 0
+    with pytest.raises(CircuitOpenError):
+        client.get("https://example.test/c")
+
+    # A later cooldown admits a fresh probe and a success closes the breaker.
+    clock.advance(11.0)
+    state["fail"] = False
+    resp = client.get("https://example.test/d")
+    assert resp.status_code == 200
+    assert client.breaker_state is CircuitState.CLOSED
+    client.close()
+
+
+def test_stream_get_holds_concurrency_slot_until_close_idempotent() -> None:
+    """M2: stream owns the slot until close()/__exit__/exhaustion."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"abcdefghij")
+
+    client = HTTPClient(
+        transport=httpx.MockTransport(handler),
+        max_concurrency=1,
+        retry={"max_attempts": 1},
+        breaker={"threshold": 10},
+    )
+    limiter = client._rate_limiter
+    stream = client.stream_get("https://example.test/big", chunk_size=4)
+    assert limiter.concurrency._active == 1
+    assert b"".join(stream.iter_chunks(4)) == b"abcdefghij"
+    assert limiter.concurrency._active == 0  # exhausted iterator released
+    stream.close()
+    stream.close()  # idempotent double close
+    assert limiter.concurrency._active == 0
+
+    with client.stream_get("https://example.test/big") as stream2:
+        assert limiter.concurrency._active == 1
+        next(iter(stream2.iter_chunks(4)))
+    assert limiter.concurrency._active == 0  # __exit__ released
+    client.close()
+
+
+def test_request_retry_releases_concurrency_slot_before_backoff() -> None:
+    """M2: each attempt acquires rate token+slot; slot freed before sleep."""
+    holder: dict[str, HTTPClient] = {}
+    active_in_handler: list[int] = []
+    sleeper_calls: list[float] = []
+    active_during_sleep: list[int] = []
+    state = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        state["n"] += 1
+        active_in_handler.append(holder["c"]._rate_limiter.concurrency._active)
+        if state["n"] == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, content=b"ok")
+
+    def sleeper(seconds: float) -> None:
+        sleeper_calls.append(seconds)
+        active_during_sleep.append(holder["c"]._rate_limiter.concurrency._active)
+
+    client = HTTPClient(
+        transport=httpx.MockTransport(handler),
+        requests_per_minute=6000,
+        max_concurrency=1,
+        retry={"max_attempts": 2, "base_delay": 2.0},
+        breaker={"threshold": 10},
+        sleeper=sleeper,
+    )
+    holder["c"] = client
+    acquire_count = {"n": 0}
+    original_acquire = client._rate_limiter.acquire
+
+    def counting_acquire():
+        acquire_count["n"] += 1
+        return original_acquire()
+
+    client._rate_limiter.acquire = counting_acquire  # type: ignore[method-assign]
+    resp = client.get("https://example.test/retry")
+    assert resp.status_code == 200
+    assert state["n"] == 2
+    assert active_in_handler == [1, 1]
+    assert sleeper_calls == [2.0]
+    assert active_during_sleep == [0]
+    assert acquire_count["n"] == 2  # a fresh rate token per attempt
+    client.close()
+
+
+def test_401_raises_non_retryable_and_trips_breaker() -> None:
+    """M3: 401 is an auth failure error, never a successful fetch result."""
+    sleeper = FakeSleeper()
+    calls = {"n": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        return httpx.Response(401, content=b"login required")
+
+    client = HTTPClient(
+        transport=httpx.MockTransport(handler),
+        retry={"max_attempts": 3, "base_delay": 1.0},
+        breaker={"threshold": 1, "cooldown_seconds": 60.0},
+        sleeper=sleeper,
+    )
+    with pytest.raises(NonRetryableError):
+        client.get("https://example.test/private")
+    assert calls["n"] == 1
+    assert sleeper.calls == []
+    assert client.breaker_state is CircuitState.OPEN
+    client.close()
+
+
+def test_stream_get_403_raises_non_retryable_and_releases_slot() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(403, content=b"blocked")
+
+    client = HTTPClient(
+        transport=httpx.MockTransport(handler),
+        max_concurrency=1,
+        retry={"max_attempts": 1},
+        breaker={"threshold": 10},
+    )
+    with pytest.raises(NonRetryableError):
+        client.stream_get("https://example.test/stream")
+    assert client._rate_limiter.concurrency._active == 0
     client.close()

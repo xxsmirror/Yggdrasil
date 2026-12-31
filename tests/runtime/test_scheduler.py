@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from typer.testing import CliRunner
 
 from yggdrasil.runtime.cli import app
-from yggdrasil.runtime.scheduler import tick
+from yggdrasil.runtime.scheduler import discover_schedules, tick
 from yggdrasil.storage.task_store import TaskStore
 
 T0 = datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
@@ -137,3 +138,75 @@ def test_schedule_run_once_cli(tmp_path: Path) -> None:
         assert store.count_all() == 1
     finally:
         store.close()
+
+
+def test_same_action_different_params_worker_interval_do_not_collide(tmp_path: Path) -> None:
+    """M11: idempotency key includes worker, interval and normalized params hash."""
+    sites = tmp_path / "sites"
+    _write_site(
+        sites,
+        "demo",
+        "schedules:\n"
+        "  - action: poll\n"
+        "    worker: graph\n"
+        "    interval_seconds: 60\n"
+        "    params: {board: alpha}\n"
+        "    enabled: true\n"
+        "  - action: poll\n"
+        "    worker: graph\n"
+        "    interval_seconds: 60\n"
+        "    params: {board: beta}\n"
+        "    enabled: true\n"
+        "  - action: poll\n"
+        "    worker: watch\n"
+        "    interval_seconds: 60\n"
+        "    params: {board: alpha}\n"
+        "    enabled: true\n"
+        "  - action: poll\n"
+        "    worker: graph\n"
+        "    interval_seconds: 120\n"
+        "    params: {board: alpha}\n"
+        "    enabled: true\n",
+    )
+    store = TaskStore(tmp_path / "tasks.db")
+    try:
+        dispatched = tick(store, sites, now=T0)
+        assert len(dispatched) == 4
+        keys = {task.idempotency_key for task in store.list_tasks(limit=10)}
+        assert len(keys) == 4
+        assert store.count_all() == 4
+        # Same tick again is still deduplicated per distinct key.
+        assert tick(store, sites, now=T0 + timedelta(seconds=1)) == []
+        assert store.count_all() == 4
+    finally:
+        store.close()
+
+
+def test_discover_schedules_logs_structured_warning_for_invalid_manifest(
+    tmp_path: Path, caplog
+) -> None:
+    """L3: invalid manifests are skipped but logged with site + error details."""
+    sites = tmp_path / "sites"
+    _write_site(
+        sites,
+        "good_site",
+        "schedules:\n"
+        "  - action: poll\n"
+        "    worker: graph\n"
+        "    interval_seconds: 60\n"
+        "    enabled: true\n",
+    )
+    bad = sites / "bad_site"
+    bad.mkdir(parents=True)
+    (bad / "manifest.yaml").write_text(
+        "site_id: bad_site\nname: bad\nversion: '1.0'\nmode: bogus_mode\n",
+        encoding="utf-8",
+    )
+    with caplog.at_level(logging.WARNING, logger="yggdrasil.runtime.scheduler"):
+        schedules = discover_schedules(sites)
+    assert [site_id for site_id, _ in schedules] == ["good_site"]
+    records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert records, "invalid manifest must emit a warning, not be silently swallowed"
+    assert any("bad_site" in r.getMessage() for r in records)
+    assert any(getattr(r, "site_id", None) == "bad_site" for r in records)
+    assert any(getattr(r, "error_type", None) for r in records)

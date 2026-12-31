@@ -224,3 +224,21 @@ def test_lazy_exports_and_export_lightweight_boundary() -> None:
     assert not any(
         "capabilities/markdown.py" in rel for rel in plan.files
     ), "markdown capability must stay out of trimmed ygg-export deliverables"
+
+
+def test_deeply_nested_html_does_not_recurse_error() -> None:
+    """L2: 2000 nested divs/spans must not raise RecursionError."""
+    depth = 2000
+    html = "<html><body>" + "<div>" * depth + "deep content" + "</div>" * depth + "</body></html>"
+    md = html_to_markdown(html)
+    assert "deep content" in md
+
+    inline_html = (
+        "<html><body><p>"
+        + "<span>" * depth
+        + "inline deep"
+        + "</span>" * depth
+        + "</p></body></html>"
+    )
+    inline_md = html_to_markdown(inline_html)
+    assert "inline deep" in inline_md

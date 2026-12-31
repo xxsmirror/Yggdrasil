@@ -13,7 +13,8 @@ This module MUST NOT import ``playwright`` / ``browser`` or ``storage``
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+import threading
+from collections.abc import Callable, Iterator
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -32,6 +33,7 @@ from yggdrasil.capabilities.rate_limit import (
 )
 from yggdrasil.capabilities.retry import (
     CircuitBreaker,
+    CircuitOpenError,
     CircuitState,
     NonRetryableError,
     RetryableError,
@@ -87,10 +89,20 @@ class StreamedResponse:
 
     Satisfies the ``RangeDownload`` protocol structurally (``status_code``,
     ``headers``, ``iter_chunks``, ``close``) so the media downloader can consume
-    it directly without any adapter.
+    it directly without any adapter. Holds the concurrency slot for the full
+    lifetime of the stream and releases it idempotently on ``close()`` /
+    ``__exit__`` or when the chunk iterator is exhausted.
     """
 
-    __slots__ = ("_closable", "_iterator", "headers", "status_code")
+    __slots__ = (
+        "_closable",
+        "_iterator",
+        "_lock",
+        "_release",
+        "_released",
+        "headers",
+        "status_code",
+    )
 
     def __init__(
         self,
@@ -98,26 +110,59 @@ class StreamedResponse:
         headers: dict[str, str],
         iterator: Iterator[bytes],
         closable: Any | None = None,
+        release: Callable[[], None] | None = None,
     ) -> None:
         self.status_code = status_code
         self.headers = headers
         self._iterator = iterator
         self._closable = closable
+        self._release = release
+        self._released = False
+        self._lock = threading.Lock()
+
+    def _release_slot(self) -> None:
+        """Release the caller-owned concurrency slot at most once."""
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+            release = self._release
+            self._release = None
+        if release is not None:
+            try:
+                release()
+            except Exception:  # noqa: BLE001, S110 - slot release is best-effort
+                pass
 
     def iter_chunks(self, chunk_size: int) -> Iterator[bytes]:
         """Yield the response body in ``chunk_size`` byte slices."""
-        if self._iterator is None:
+        iterator = self._iterator
+        if iterator is None:
             return iter(())
-        return self._iterator
+
+        def _wrapped() -> Iterator[bytes]:
+            try:
+                yield from iterator
+            finally:
+                self._release_slot()
+
+        return _wrapped()
 
     def close(self) -> None:
-        """Release the underlying transport (idempotent)."""
+        """Release the underlying transport and concurrency slot (idempotent)."""
         if self._closable is not None:
             try:
                 self._closable.close()
             except Exception:  # noqa: BLE001, S110 - closing a dead stream is a no-op
                 pass
         self._iterator = None
+        self._release_slot()
+
+    def __enter__(self) -> StreamedResponse:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
 
 def _lazy_curl_cffi() -> Any:
@@ -251,6 +296,30 @@ class HTTPClient:
             impersonate=impersonate,
         )
 
+    def _merge_auth(
+        self,
+        headers: dict[str, str] | None,
+        cookies: dict[str, str] | None,
+        impersonate: str | None,
+    ) -> tuple[dict[str, str], dict[str, str]]:
+        """Merge credential + caller headers/cookies consistently for all paths.
+
+        For the httpx path cookies are folded into a ``Cookie`` header; for the
+        curl_cffi ``impersonate`` path the merged cookie dict is forwarded so
+        session credentials are never silently dropped (H3).
+        """
+        merged_headers = self._credentials.auth_headers()
+        if headers:
+            merged_headers.update(headers)
+        merged_cookies = dict(self._credentials.cookies())
+        if cookies:
+            merged_cookies.update(cookies)
+        if merged_cookies and impersonate is None:
+            merged_headers["Cookie"] = "; ".join(
+                f"{k}={v}" for k, v in merged_cookies.items()
+            )
+        return merged_headers, merged_cookies
+
     def stream_get(
         self,
         url: str,
@@ -268,26 +337,41 @@ class HTTPClient:
         sanitized response headers, and a chunked byte iterator. The body is
         never fully buffered in memory — callers pull bytes chunk by chunk,
         which is exactly what the media downloader's resumable Range loop needs.
-        """
-        merged_headers = self._credentials.auth_headers()
-        if headers:
-            merged_headers.update(headers)
-        cookie_pairs = list(self._credentials.cookies().items())
-        if cookies:
-            cookie_pairs = [*cookie_pairs, *cookies.items()]
-        if cookie_pairs and impersonate is None:
-            merged_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie_pairs)
 
+        The concurrency slot is held for the stream's whole lifetime and
+        released by :meth:`StreamedResponse.close` / ``__exit__`` (or when the
+        iterator is exhausted); a connection/stream-init failure records a
+        breaker failure and releases the slot immediately (M1/M2).
+        """
+        merged_headers, merged_cookies = self._merge_auth(headers, cookies, impersonate)
         self._breaker.before_request()
         self._rate_limiter.acquire()
+        release = self._rate_limiter.release
         try:
             if impersonate is not None:
-                return self._stream_via_curl_cffi(
-                    url, merged_headers, dict(cookies or {}), impersonate, chunk_size, timeout
+                streamed = self._stream_via_curl_cffi(
+                    url,
+                    merged_headers,
+                    merged_cookies,
+                    impersonate,
+                    chunk_size,
+                    timeout,
+                    release=release,
                 )
-            return self._stream_via_httpx(url, merged_headers, params, chunk_size, timeout)
-        finally:
+            else:
+                streamed = self._stream_via_httpx(
+                    url, merged_headers, params, chunk_size, timeout, release=release
+                )
+        except Exception:
+            self._breaker.record_result(status=None)
             self._rate_limiter.release()
+            raise
+        status = streamed.status_code
+        self._breaker.record_result(status=status, auth_failure=(status == 401))
+        if status in (401, 403):
+            streamed.close()
+            raise NonRetryableError(f"HTTP {status} for {url}")
+        return streamed
 
     def request(
         self,
@@ -303,43 +387,51 @@ class HTTPClient:
     ) -> HTTPResponse:
         """Send a request, returning a normalized :class:`HTTPResponse`.
 
-        Flow: breaker gate -> rate-limit + concurrency acquire -> retry loop
-        -> breaker record -> concurrency release. Transport-level errors
-        (timeouts, connection failures) are retried with backoff; HTTP 429/5xx
-        are retried; HTTP 404 (and other non-retryable statuses) raise
-        :class:`NonRetryableError`; blocking 403/429 and auth failures feed
-        the circuit breaker; an open breaker raises
+        Each retry attempt runs the breaker gate, acquires a fresh rate token
+        plus concurrency slot, releases the slot immediately after the single
+        attempt ends, and only then sleeps for backoff (M2). Transport-level
+        errors (timeouts, connection failures) are retried with backoff; HTTP
+        429/5xx are retried; HTTP 401/403/404 (and other non-retryable
+        statuses) raise :class:`NonRetryableError`; blocking 403/429 and auth
+        failures feed the circuit breaker; an open breaker raises
         :class:`CircuitOpenError` before any network call.
         """
-        merged_headers = self._credentials.auth_headers()
-        if headers:
-            merged_headers.update(headers)
-        cookie_pairs = list(self._credentials.cookies().items())
-        if cookies:
-            cookie_pairs = [*cookie_pairs, *cookies.items()]
-        if cookie_pairs and impersonate is None:
-            merged_headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in cookie_pairs)
+        merged_headers, merged_cookies = self._merge_auth(headers, cookies, impersonate)
+        if impersonate is not None:
+            def attempt() -> HTTPResponse:
+                return self._attempt_impersonated(
+                    method,
+                    url,
+                    merged_headers,
+                    merged_cookies,
+                    content,
+                    params,
+                    timeout,
+                    impersonate,
+                )
+        else:
+            def attempt() -> HTTPResponse:
+                return self._attempt(
+                    method, url, merged_headers, content, params, timeout
+                )
 
-        self._breaker.before_request()
-        self._rate_limiter.acquire()
-        try:
-            if impersonate is not None:
-                def attempt() -> HTTPResponse:
-                    return self._attempt_impersonated(
-                        method, url, merged_headers, dict(cookies or {}), content, params, timeout, impersonate
-                    )
-            else:
-                def attempt() -> HTTPResponse:
-                    return self._attempt(
-                        method, url, merged_headers, content, params, timeout
-                    )
-            return self._retry_policy.execute(attempt, retryable=self._is_retryable)
-        finally:
+        def before_attempt() -> None:
+            self._breaker.before_request()
+            self._rate_limiter.acquire()
+
+        def after_attempt() -> None:
             self._rate_limiter.release()
+
+        return self._retry_policy.execute(
+            attempt,
+            retryable=self._is_retryable,
+            before_attempt=before_attempt,
+            after_attempt=after_attempt,
+        )
 
     def _is_retryable(self, exc: Exception) -> bool:
         """Classify an exception for the retry policy."""
-        if isinstance(exc, NonRetryableError):
+        if isinstance(exc, (NonRetryableError, CircuitOpenError)):
             return False
         status = getattr(exc, "status_code", None)
         if status is not None:
@@ -385,6 +477,8 @@ class HTTPClient:
         auth_failure = status == 401
         self._breaker.record_result(status=status, auth_failure=auth_failure)
 
+        if status in (401, 403):
+            raise NonRetryableError(f"HTTP {status} for {url}")
         if status == 404:
             raise NonRetryableError(f"404 Not Found: {url}")
         if is_retryable_status(status):
@@ -439,6 +533,8 @@ class HTTPClient:
         auth_failure = status == 401
         self._breaker.record_result(status=status, auth_failure=auth_failure)
 
+        if status in (401, 403):
+            raise NonRetryableError(f"HTTP {status} for {url}")
         if status == 404:
             raise NonRetryableError(f"404 Not Found: {url}")
         if is_retryable_status(status):
@@ -452,6 +548,8 @@ class HTTPClient:
         params: dict[str, Any] | None,
         chunk_size: int,
         timeout: float | None,
+        *,
+        release: Callable[[], None] | None = None,
     ) -> StreamedResponse:
         """Open a streaming httpx response and wrap it as a StreamedResponse."""
         httpx = _lazy_httpx()
@@ -474,8 +572,7 @@ class HTTPClient:
                 except Exception:  # noqa: BLE001, S110 - dead stream close is a no-op
                     pass
 
-        self._breaker.record_result(status=status, auth_failure=(status == 401))
-        return StreamedResponse(status, sanitized, _chunks(), closable=response)
+        return StreamedResponse(status, sanitized, _chunks(), closable=response, release=release)
 
     def _stream_via_curl_cffi(
         self,
@@ -485,6 +582,8 @@ class HTTPClient:
         impersonate: str,
         chunk_size: int,
         timeout: float | None,
+        *,
+        release: Callable[[], None] | None = None,
     ) -> StreamedResponse:
         """Open a streaming curl_cffi response (TLS impersonation)."""
         requests = self._impersonate_transport or _lazy_curl_cffi()
@@ -514,5 +613,4 @@ class HTTPClient:
                 except Exception:  # noqa: BLE001, S110 - dead stream close is a no-op
                     pass
 
-        self._breaker.record_result(status=status, auth_failure=(status == 401))
-        return StreamedResponse(status, sanitized, _chunks(), closable=response)
+        return StreamedResponse(status, sanitized, _chunks(), closable=response, release=release)

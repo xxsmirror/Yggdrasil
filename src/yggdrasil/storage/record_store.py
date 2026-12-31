@@ -11,11 +11,13 @@ read-only event ledger.
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qsl, quote_plus, urlsplit, urlunsplit
 
 from yggdrasil.contracts.archetype import (
     DEFAULT_ARCHETYPE,
@@ -25,6 +27,154 @@ from yggdrasil.contracts.archetype import (
 )
 from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.record import Record
+
+# ---------------------------------------------------------------------------
+# M8 — unified redaction for persisted error messages and event metadata
+# ---------------------------------------------------------------------------
+
+REDACTED_VALUE = "***REDACTED***"
+MAX_EVENT_MESSAGE_CHARS = 1000
+MAX_METADATA_STRING_CHARS = 500
+MAX_ERROR_MESSAGE_CHARS = 1000
+
+# Header names whose values must never reach disk (per docs/rules/40-security.md).
+SENSITIVE_HEADER_NAMES: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "x-api-key",
+        "x-auth-token",
+        "x-csrf-token",
+        "api-key",
+        "apikey",
+    }
+)
+
+# URL query parameter names carrying credentials or signatures.
+SENSITIVE_QUERY_PARAMS: frozenset[str] = frozenset(
+    {
+        "token",
+        "key",
+        "secret",
+        "password",
+        "passwd",
+        "auth",
+        "sig",
+        "signature",
+        "access_token",
+        "refresh_token",
+        "api_key",
+        "apikey",
+        "session",
+        "sessionid",
+    }
+)
+
+# Dict keys (case-insensitive) whose values are redacted in event metadata.
+SENSITIVE_METADATA_KEYS: frozenset[str] = frozenset(
+    {
+        *SENSITIVE_HEADER_NAMES,
+        *SENSITIVE_QUERY_PARAMS,
+    }
+)
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_HEADER_LINE_RE = re.compile(
+    r"(?i)\b(" + "|".join(sorted(SENSITIVE_HEADER_NAMES, key=len, reverse=True)) + r")"
+    r"(\s*[:=]\s*)([^\r\n]+)"
+)
+_JSON_KV_RE = re.compile(
+    r'(?i)("(?:' + "|".join(sorted(SENSITIVE_METADATA_KEYS, key=len, reverse=True)) + r')"'
+    r'\s*:\s*)"[^"]*"'
+)
+
+
+def truncate_text(text: str, max_length: int) -> str:
+    """Truncate ``text`` to at most ``max_length`` characters with a marker."""
+    if max_length <= 0 or len(text) <= max_length:
+        return text
+    marker = "...[truncated]"
+    if max_length <= len(marker):
+        return text[:max_length]
+    return text[: max_length - len(marker)] + marker
+
+
+def _redact_url(match: re.Match[str]) -> str:
+    raw = match.group(0)
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw
+    if not parts.query:
+        return raw
+    changed = False
+    pairs: list[str] = []
+    for key, value in parse_qsl(parts.query, keep_blank_values=True):
+        if key.lower() in SENSITIVE_QUERY_PARAMS:
+            pairs.append(f"{quote_plus(key)}={REDACTED_VALUE}")
+            changed = True
+        else:
+            pairs.append(f"{quote_plus(key)}={quote_plus(value)}")
+    if not changed:
+        return raw
+    return urlunsplit(parts._replace(query="&".join(pairs)))
+
+
+def redact_sensitive_text(text: str) -> str:
+    """Mask credentials in headers, JSON snippets and URL query parameters."""
+    if not text:
+        return text
+    redacted = _URL_RE.sub(_redact_url, text)
+    redacted = _HEADER_LINE_RE.sub(
+        lambda m: f"{m.group(1)}{m.group(2)}{REDACTED_VALUE}", redacted
+    )
+    redacted = _JSON_KV_RE.sub(
+        lambda m: f'{m.group(1)}"{REDACTED_VALUE}"', redacted
+    )
+    return redacted
+
+
+def _is_sensitive_key(key: str) -> bool:
+    lowered = key.strip().lower()
+    if lowered in SENSITIVE_METADATA_KEYS:
+        return True
+    return lowered.endswith(("_token", "_secret", "_password", "_passwd"))
+
+
+def sanitize_metadata_value(value: Any) -> Any:
+    """Recursively redact sensitive keys/values and truncate long snippets."""
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for key, item in value.items():
+            key_str = str(key)
+            if _is_sensitive_key(key_str):
+                sanitized[key_str] = REDACTED_VALUE
+            else:
+                sanitized[key_str] = sanitize_metadata_value(item)
+        return sanitized
+    if isinstance(value, (list, tuple)):
+        return [sanitize_metadata_value(item) for item in value]
+    if isinstance(value, str):
+        cleaned = redact_sensitive_text(value)
+        return truncate_text(cleaned, MAX_METADATA_STRING_CHARS)
+    return value
+
+
+def sanitize_event_metadata(metadata: Any) -> dict[str, Any]:
+    """Return a disk-safe copy of an event metadata mapping."""
+    if not isinstance(metadata, dict):
+        return {}
+    result = sanitize_metadata_value(metadata)
+    assert isinstance(result, dict)
+    return result
+
+
+def sanitize_error_message(exc: BaseException) -> str:
+    """Build a redacted, length-capped ``last_error`` string for ``exc``."""
+    raw = f"{type(exc).__name__}: {exc}"
+    return truncate_text(redact_sensitive_text(raw), MAX_ERROR_MESSAGE_CHARS)
 
 
 def _utc(dt: datetime) -> datetime:
@@ -516,6 +666,10 @@ class EventStore:
         )
 
     def append(self, event: Event) -> None:
+        message = truncate_text(
+            redact_sensitive_text(event.message or ""), MAX_EVENT_MESSAGE_CHARS
+        )
+        metadata = sanitize_event_metadata(event.metadata)
         cur = self._conn.cursor()
         try:
             cur.execute(
@@ -531,8 +685,8 @@ class EventStore:
                     event.severity,
                     event.site_id,
                     event.task_id,
-                    event.message,
-                    json.dumps(event.metadata, ensure_ascii=False),
+                    message,
+                    json.dumps(metadata, ensure_ascii=False),
                     _iso(event.created_at),
                 ),
             )
