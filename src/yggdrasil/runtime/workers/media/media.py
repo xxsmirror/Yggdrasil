@@ -25,6 +25,7 @@ Every success lands an :class:`Artifact` **and** a :class:`Record` plus an
 
 from __future__ import annotations
 
+import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -102,7 +103,7 @@ class MediaWorker:
         # the worker lazily builds one that reuses the site's gated HTTPClient
         # (proxy + credentials + rate-limit + breaker) via HTTPClient.stream_get.
         self._downloader = downloader
-        self._owns_downloader = downloader is None
+        self._downloaders: dict[str, ResumableDownloader] = {}
         self._sites_dir = Path(sites_dir) if sites_dir is not None else None
         self._http_client = http_client
         self._credentials = credentials
@@ -137,6 +138,12 @@ class MediaWorker:
         return self._binary_runner.run(args, cwd=cwd, timeout=timeout, env=env)
 
     # -- task processing -------------------------------------------------------
+
+    @staticmethod
+    def _record_id_for(site_id: str, entity_key: str, content_hash: str) -> str:
+        """Deterministic record_id for a media payload (at-least-once safe)."""
+        key = f"yggdrasil:media:record:{site_id}:{entity_key}:{content_hash}"
+        return f"rec_{uuid.uuid5(uuid.NAMESPACE_URL, key).hex}"
 
     def _renew_lease(self, task: Task) -> Callable[[], None]:
         """Keep the long download's lease alive (anti-zombie safety valve).
@@ -182,13 +189,18 @@ class MediaWorker:
         return client
 
     def _ensure_downloader(self, task: Task) -> ResumableDownloader:
-        """Build the default downloader on first use, reusing the HTTP stack."""
+        """Resolve a per-site downloader bound to that site's isolated HTTP stack."""
         if self._downloader is not None:
             return self._downloader
-        client = self._http_client_for(task.site_id)
+        site_id = task.site_id
+        cached = self._downloaders.get(site_id)
+        if cached is not None:
+            return cached
+        client = self._http_client_for(site_id)
         transport = _StreamGetTransport(client)
-        self._downloader = ResumableDownloader(self._artifact_store, transport=transport)
-        return self._downloader
+        downloader = ResumableDownloader(self._artifact_store, transport=transport)
+        self._downloaders[site_id] = downloader
+        return downloader
 
     def _process(self, task: Task, now: datetime) -> None:
         """Execute one claimed media task end-to-end."""
@@ -220,7 +232,7 @@ class MediaWorker:
         )
 
         record = Record(
-            record_id=new_id("rec_"),
+            record_id=self._record_id_for(task.site_id, url, artifact.content_hash),
             site_id=task.site_id,
             task_id=task.task_id,
             artifact_id=artifact.artifact_id,

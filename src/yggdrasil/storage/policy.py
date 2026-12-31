@@ -102,6 +102,7 @@ class StoragePolicy:
     artifact_max_bytes: int = 5 * 1024**3
     succeeded_task_ttl_days: int = 30
     event_ttl_days: int = 90
+    orphan_part_ttl_hours: int = 24
 
     policies: Mapping[str, RetentionPolicy] = field(
         default_factory=lambda: dict(BUILTIN_POLICIES)
@@ -124,6 +125,8 @@ class StoragePolicy:
             raise ValueError("artifact_max_bytes must be > 0")
         if self.succeeded_task_ttl_days < 0 or self.event_ttl_days < 0:
             raise ValueError("task/event TTL days must be >= 0")
+        if self.orphan_part_ttl_hours < 0:
+            raise ValueError("orphan_part_ttl_hours must be >= 0")
         self._lookup_name(self.default_policy_name)
 
     def _lookup(self, value: str | RetentionPolicy) -> RetentionPolicy:

@@ -1,50 +1,31 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 12C 运行时调度、HTTP/熔断能力层核心加固与文档瘦身** — **DONE（离线验证全绿：451 passed, 1 warning；ruff / docs sync --check 全绿；等待用户验收，未执行 Git 提交）**。
-- Baseline: Slice 12B 基线 424 passed → 当前 451 passed（净增 27 项）；历史切片完整记录已无损归档至 `docs/archive/HANDOFF_HISTORY.md`。
-- Working tree: 未提交工作树含 Slice 11B 实弹验收修复 + 11C + 12A + 12B + 12C。
+- Active Stage: **Slice 12D MediaWorker 流式零 OOM 与存储引擎一致性加固** — **DONE（离线验证全绿：476 passed, 1 warning；ruff / docs sync --check 全绿；等待用户验收，未执行 Git 提交）**。
+- Baseline: Slice 12C 基线 451 passed → 当前 476 passed（净增 25 项）；历史切片完整记录已无损归档至 `docs/archive/HANDOFF_HISTORY.md`。
+- Working tree: 未提交工作树含 Slice 11B 实弹验收修复 + 11C + 12A + 12B + 12C + 12D。
 
-## Slice 12C Completion Record（全量审计清零 1/4：H1/H3/M1/M2/M3/M6/M7/M8/M11/L2/L3/L4/L11）
-- **1. [H1] 长任务租约心跳 + 安全失败**
-  - `runtime/workers/_dispatch.py` 新增共享 `LeaseHeartbeat`（守护线程 + 独立 SQLite 连接周期续租，默认间隔 `max(1s, lease_ttl/3)`，支持注入 clock/interval），`WatchWorker`/`GraphWorker` 构造参数新增 `lease_renew_seconds` 并在 `run_once` 包裹处理全程；`mark_succeeded` 前停止心跳。
-  - `mark_failed_safe` 显式捕获 `LeaseOwnershipError` 降级为 warning 日志（不二次抛错击穿 `runner.py` 并发池）；watch/graph `run_once` 捕获 `LeaseOwnershipError` 安全终止，不触碰已被接管任务状态。
-- **2. [M7] 异常分类收窄**
-  - `classify_error` 将 `TypeError/KeyError/AttributeError/ValueError/NameError/ImportError/IndexError/SyntaxError/ZeroDivisionError` 与 `CapabilityNotDeclaredError`/`ContractViolationError`/`LeaseOwnershipError` 归为不可重试；`CircuitOpenError` 显式归为受控退避（retryable）避免熔断期无意义连撞。
-- **3. [M8] 统一脱敏与截断**
-  - 在 `storage/record_store.py`（实际 `EventStore` 所在文件，仓库无 `event_store.py`）新增纯 stdlib 脱敏入口：`redact_sensitive_text`（Authorization/Proxy-Authorization/Cookie/Set-Cookie/X-Api-Key 等敏感头、URL `token/key/secret/password/passwd/auth/sig/signature/access_token/refresh_token/api_key/session` 查询参数、JSON 敏感键）、`sanitize_event_metadata`（递归敏感键掩码 + 字符串截断 500）、`sanitize_error_message`（脱敏 + 上限 1000）。`EventStore.append` 落盘前统一清洗 `message`/`metadata`；`_dispatch.mark_failed_safe` 的 `last_error` 走统一入口。
-- **4. [H3+M1+M2+M3] HTTP 客户端与熔断器四连修**
-  - **H3**：`_merge_auth` 统一合并凭据 Cookie 与显式 `cookies`，`request()` 与 `stream_get()` 的 curl_cffi `impersonate` 分支均透传合并后的 cookie dict。
-  - **M1**：`CircuitBreaker.record_result` 将 `status=None`/`failure=True` 计为失败；`stream_get` 建连/流初始化异常记录失败并释放并发槽与 HALF_OPEN 探针标记；HALF_OPEN 探针失败重新回到 OPEN 而非误重置 CLOSED。
-  - **M2**：`StreamedResponse` 持有并发槽至 `close()`/`__exit__`/迭代耗尽并幂等释放（`iter_chunks` 包装 finally + 线程锁）；`RetryPolicy.execute` 新增 `before_attempt`/`after_attempt` 钩子，`request()` 每次尝试前经熔断门禁 + 取速率令牌与并发槽，单次尝试结束立即释放槽再退避睡眠（每次重试均消耗 rpm 令牌）。
-  - **M3**：`http.py` 对 401/403 记录熔断结果后抛 `NonRetryableError`（不再返回成功数据）；`stream_get` 对 401/403 关闭流、释放槽后抛 `NonRetryableError`；watch/graph lite 分支显式校验 `resp.ok`，禁止把 401/403 拦截页保存为快照并标 `succeeded`。
-- **5. [M6] GraphWorker 持久化插件 artifacts**
-  - `GraphWorker` 对齐 WatchWorker：注入 `ctx.artifact_writer` 回调、合并 `writer_saved + result.artifacts` 调用 `persist_plugin_artifacts` 落盘并写 `artifact_saved` 事件、记录 `last_artifacts`，插件返回事件与产物不再静默丢弃。
-- **6. [M11+L3+L4] 调度器与派生加固**
-  - `scheduler.py` 幂等键升级为 `sched:{site_id}:{action}:{worker}:{interval_seconds}:{params_sha256[:12]}:{bucket}`（规范化 JSON 排序序列化），同 action 不同 params/worker/interval 不再撞键。
-  - `discover_schedules` 捕获 manifest 异常时输出含站点名、异常类型/消息的结构化 warning（`extra={"site_id", "error_type", "error"}` + `exc_info`），不再静默吞错。
-  - `_dispatch._enqueue_spec` 校验 `TaskSpec.site_id == parent_task.site_id`（跨站抛 `ContractViolationError`）；`persist_plugin_result` 增加单次执行 `next_tasks` 上限 `MAX_NEXT_TASKS_PER_EXECUTION = 1000`。
-- **7. [L2] markdown 防递归爆栈**
-  - `capabilities/markdown.py` 的 `_raw_text`/`_find_first`/`_mark_excluded`/`_find_tex_annotation`/表格收集改为迭代遍历；渲染函数通过 `_RenderContext.depth` + `MAX_RENDER_DEPTH = 80` 显式限深并回退纯文本提取；2000 层嵌套 `<div>`/`<span>` 不再触发 `RecursionError`。
-- **8. [L11] 文档修复与瘦身**
-  - `docs/rules/00-project-context.md` 修复损坏标题行，补全实际环境（Python 3.11 / Conda `Yggdrasil` / Windows PowerShell 5 / 单库 `.ygg_data` + 逻辑分池 / 临时目录避坑）。
-  - `HANDOFF.md` 历史记录无损归档至 `docs/archive/HANDOFF_HISTORY.md`；本文件精简至 150 行内；`docs/ARCHITECTURE_MAP.md` 与 `docs/PLUGIN_API.md` 同步幂等键格式与 12C 架构决策。
-- **9. 测试与门禁**
-  - 更新既有测试意图：`tests/capabilities/test_http.py` 403 断言改为 `NonRetryableError`；`tests/runtime/test_dispatch.py` `classify_error` 新分类；`tests/runtime/test_concurrency.py` 共享熔断 403 改为失败统计；`tests/integration/test_fault_injection.py` drill5 403 断言更新。
-  - 新增离线测试：`tests/capabilities/test_http.py`（H3 cookie 合并、M1 HALF_OPEN 探针释放、M2 流持有/幂等释放并发槽、M2 重试退避前释放槽与逐次取令牌、M3 401/stream 403）；`tests/capabilities/test_retry.py`（status=None 计失败、HALF_OPEN 失败清探针、逐次尝试钩子顺序）；`tests/capabilities/test_markdown.py`（2000 层 div/span 不爆栈）；`tests/runtime/test_dispatch.py`（租约丢失不抛错、last_error/Event 脱敏截断、跨站拒绝、next_tasks 上限、LeaseHeartbeat 续租与失权）；`tests/runtime/test_scheduler.py`（同 action 不同 params/worker/interval 不撞键、discover_schedules 结构化 warning）；`tests/runtime/test_worker_hardening.py`（lite 403 不成功、长任务心跳续租、watch/graph 失权安全终止、并发池不炸、GraphWorker 落盘 artifacts/events）。
-  - 验证：`ruff check src sites tests` → **All checks passed!**；`python -m yggdrasil docs sync --check` → 两份 `[ok]`；全量 `pytest -q`（Conda `Yggdrasil`、工作区 `.tmp_pytest` TEMP/`--basetemp`）→ **451 passed, 1 warning in 145.59s**（唯一 warning 仍为 Starlette TestClient httpx 上游弃用提示；含 AST 架构审计与 `ygg-export` 黑盒冒烟）。
-  - 红线遵守：未改动 media worker、storage 底层归档/GC、ui、exporter；`record_store.py` 仅新增 M8 脱敏入口并在 `EventStore.append` 调用（无新模块，`ygg-export` 白名单与轻量边界不受影响）；未执行 `git commit`。
+## Slice 12D Completion Record（全量审计清零 2/4：H4/M4/M5/M10/M12/M14/L1/L5/L6）
+- **1. [H4] 媒体下载真流式落盘**：`storage/artifact_store.py` 新增 `save_from_path`/`commit_file`：分块计算 SHA-256 与大小、校验 `expected_sha256/expected_size`，同盘 `os.replace` 原子移动、跨盘分块复制到 `.tmp` 后原子替换，支持流式 zstd 压缩；`runtime/workers/media/downloader.py` 提交阶段彻底移除 `part_path.read_bytes()`，改走 `save_from_path(..., move=True)`，内存峰值常量级。
+- **2. [M4+M5+L6] MediaWorker 隔离、幂等与续传加固**：`media.py` 按 `site_id` 缓存独立 `HTTPClient` 与 `ResumableDownloader`（不再复用首个站点）；`record_id` 改为 `uuid5(NAMESPACE_URL, "yggdrasil:media:record:{site_id}:{url}:{content_hash}")` 确定性生成，重试/租约回收重跑不重复插入 `records`；`downloader.py` 续传同样解析校验 `Content-Range`/`Content-Length` 与已有偏移/总长一致性，HTTP 416 先按 `bytes */total` 核对是否已完整（哈希通过直接提交），否则清理无效 `.part` 最多回退一次从 0 重下。
+- **3. [M10] `tasks purge` 防全表误删**：`TaskStore.delete_tasks` 无过滤默认抛 `ValueError`，仅显式 `allow_unfiltered=True` 放行；CLI `ygg tasks purge --apply` 无任何过滤条件时拒绝并非零退出，新增 `--all` 显式确认全量清空（须配合 `--apply`）；`docs/CLI_REFERENCE.md` 已由 `ygg docs sync` 更新。
+- **4. [M14] `entity_latest` 单调与迁移原子性**：`record_store.py` upsert 增加 `WHERE excluded.extracted_at >= entity_latest.extracted_at OR 旧值为空` 守卫；旧库 `pool`/`archetype` 补列与回填包裹单一 `BEGIN IMMEDIATE ... COMMIT` 事务（失败回滚不留半迁移）。
+- **5. [M12] 冷层归档与汇总加固**：`archiver.py` 新增 `validate_schema_id` 白名单校验（拒绝 `..`/`/`/`\`/冒号/非法字符，CLI `--schema` 同步生效），SQLite 游标按 `batch_size` 分块流式读取归档，稳定批次号 + `archive-pending.json` 日志使 Stage 3 删热行失败后重跑可恢复且不产生重复冷层批次；`manifest.append_batch` 按 `path` 幂等替换。`rollup.py` 月度/日度聚合均改分块流式读取；日汇总严格「写新汇总 → 原子保存 manifest → 删旧明细」，明细改写先写新路径再切换 manifest，失败回滚汇总文件与临时明细；同日桶改为 `_merge_daily_bucket` 累加样本（count 求和、min/max 包络、均值按样本加权、first/last 保留），不再 `update` 覆盖。
+- **6. [L1+L5] Windows 路径与 GC 孤儿 `.part`**：`_sanitize_segment` 将 `:` 转义为 `_`、剔除首尾空格与结尾 `.`，拦截 `CON/PRN/AUX/NUL/COM1-9/LPT1-9`（含带扩展名形式）；`gc.py` 新增 `_gc_orphan_parts`，按 `StoragePolicy.orphan_part_ttl_hours`（默认 24h）冷却阈值清理 `artifacts/.parts/*.part`，活跃 `.part` 不参与快照配额淘汰，报告新增 `orphan_parts_deleted`/`orphan_part_bytes_freed` 并计入 `files_deleted`/`artifacts_bytes_freed`。
+- **7. 测试与门禁**：新增/更新离线单测覆盖上述 9 项（流式提交不调用 `read_bytes`、多站点客户端隔离、重试不重复记录、416 完整提交/一次回退/不回退死循环、`Content-Range`/`Content-Length` 不一致拒绝、`tasks purge` 无过滤拒绝与 `--all --apply` 放行、乱序 `extracted_at` 不回退与迁移回滚、非法 `schema_id` 归档/rollup/CLI 拒绝、归档 Stage 3 失败重跑幂等、分批流式归档、日汇总 manifest 失败回滚与同日累加合并、月度小批次一致、Windows 保留名清洗、GC 清理超时孤儿 `.part` 保留活跃）。
+  - 验证：`ruff check src sites tests` → **All checks passed!**；`python -m yggdrasil docs sync --check` → 两份 `[ok]`；全量 `pytest -q`（Conda `Yggdrasil`、`TEMP/TMP` 指向 `.tmp_pytest` + `--basetemp`）→ **476 passed, 1 warning in 168.25s**（唯一 warning 为 Starlette TestClient httpx 上游弃用提示；含 AST 架构审计与 `ygg-export` 黑盒冒烟）。
+  - 红线遵守：未改动 `ui/`、`exporter/`、`tests/architecture/_linter.py`、`scripts/`；SQLite/Parquet/路径变更向后兼容；未新增模块，`ygg-export` 轻量边界与 AST 审计不受影响；未执行 `git commit`。
 
 ## Recent Slices (Summary)
-- **Slice 12B（424 passed）**：单库分池控制台改造——`ui/service.py` 站点清单返回 `pool`/`archetype` 并默认隐藏 `test_targets`；顶部业务池胶囊 + 站点运行/体检/复制命令三件套；`/api/tasks/queue` 只读排队分布与 `/api/tasks/purge`（dry-run 默认）清理；入库抽检台默认 15 条、snapshot 按最新批次 + 排名升序、document 正文抽屉与 asset 字段展示。
+- **Slice 12C（451 passed）**：运行时能力层与调度核心加固——`LeaseHeartbeat` 长任务续租与安全失败、错误分类收窄、统一脱敏截断、HTTP 凭据合并/熔断半开/流并发槽/401-403 拒收、GraphWorker 持久化插件产物、调度幂等键升级与结构化告警、markdown 迭代防爆栈、文档瘦身。
+- **Slice 12B（424 passed）**：单库分池控制台改造——站点清单 `pool`/`archetype` 与默认隐藏 `test_targets`；顶部业务池胶囊 + 站点运行/体检/复制命令三件套；`/api/tasks/queue` 只读排队分布与 `/api/tasks/purge`（dry-run 默认）；入库抽检台默认 15 条、snapshot 最新批次 + 排名升序、document 正文抽屉与 asset 字段展示。
 - **Slice 12A（420 passed）**：关闭 7 个榜单站隐式 `fetch_entity` 派生（`fetch_details` 默认 False）；新增 `ygg tasks purge` 默认 dry-run 队列清理 CLI；引入 5 原形 `snapshot/document/event/entity/asset` 与单库逻辑分池 `pool`（旧库幂等补列回填）；`Record`/`SiteManifest`/`RecordStore` 同步支持并按 manifest 落值。
-- 更早历史（11A/11B/11C、Patch v1.3.1 及之前）详见 `docs/archive/HANDOFF_HISTORY.md`。
+- 更早历史（11A/11B/11C、Patch v1.3.1 及之前）详见 `docs/archive/HANDOFF_HISTORY.md`；Slice 12C 摘要见上。
 
 ## Next Plan
-1. **Slice 12D**：media worker 加固（审计项清零 2/4）。
-2. **Slice 12E**：storage 底层归档/GC 加固（审计项清零 3/4）。
-3. **Slice 12F**：ui 与 exporter 加固（审计项清零 4/4）。
-4. 用户本机验收 Slice 12C 后授权 Git 提交；`.ygg_corpus/` 补入 `.gitignore` 待用户确认。
+1. **Slice 12E**：剩余全量审计项清零（3/4，UI/exporter/架构 linter/scripts 等未触及范围）。
+2. **Slice 12F**：剩余全量审计项清零（4/4）。
+3. 用户本机验收 Slice 12D 后授权 Git 提交；`.ygg_corpus/` 补入 `.gitignore` 待用户确认。
 
 ## Quick Handoff Tips
 - 本机默认 `python` 为 Conda base（未装依赖）；测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或 `conda activate Yggdrasil`）。

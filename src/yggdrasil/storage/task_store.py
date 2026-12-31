@@ -593,8 +593,21 @@ class TaskStore:
         worker_type: str | None = None,
         action: str | None = None,
         site_id: str | None = None,
+        allow_unfiltered: bool = False,
     ) -> int:
-        """Delete matching tasks atomically and return the actual deleted count."""
+        """Delete matching tasks atomically and return the actual deleted count.
+
+        Hard safety guard: an unfiltered delete (all four filters empty) is
+        refused unless the caller explicitly opts in with
+        ``allow_unfiltered=True``.
+        """
+        has_filter = any(value for value in (status, worker_type, action, site_id))
+        if not has_filter and not allow_unfiltered:
+            raise ValueError(
+                "refusing unfiltered delete of all tasks: provide at least one "
+                "filter (status/worker_type/action/site_id) or explicitly pass "
+                "allow_unfiltered=True"
+            )
         where, params = self._purge_filter(
             status=status, worker_type=worker_type, action=action, site_id=site_id
         )

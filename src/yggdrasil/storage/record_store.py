@@ -291,12 +291,14 @@ class RecordStore:
     def _migrate_metadata_columns(self) -> None:
         """Idempotently add ``pool``/``archetype`` to legacy DBs and backfill.
 
-        Existing rows are never dropped or rewritten when both columns already
-        exist. When a column is added by this migration, existing rows are
-        backfilled from their ``(site_id, schema_id)`` defaults.
+        The whole migration (column DDL + row backfill) runs inside a single
+        ``BEGIN IMMEDIATE`` transaction so a crash mid-backfill can never leave
+        a half-migrated schema on disk. Existing rows are never dropped or
+        rewritten when both columns already exist.
         """
         cur = self._conn.cursor()
         try:
+            cur.execute("BEGIN IMMEDIATE;")
             cur.execute("PRAGMA table_info(records);")
             columns = {str(row["name"]) for row in cur.fetchall()}
             added_pool = "pool" not in columns
@@ -344,6 +346,13 @@ class RecordStore:
                     "WHERE archetype IS NULL OR archetype = '';",
                     (DEFAULT_ARCHETYPE,),
                 )
+            cur.execute("COMMIT;")
+        except Exception:
+            try:
+                cur.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
         finally:
             cur.close()
 
@@ -482,6 +491,9 @@ class RecordStore:
                     content_hash = excluded.content_hash,
                     extracted_at = excluded.extracted_at,
                     updated_at = excluded.updated_at
+                WHERE excluded.extracted_at >= entity_latest.extracted_at
+                   OR entity_latest.extracted_at IS NULL
+                   OR entity_latest.extracted_at = ''
                 """,
                 (
                     record.site_id,

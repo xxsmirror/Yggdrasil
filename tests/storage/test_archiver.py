@@ -317,6 +317,118 @@ def test_archive_crash_on_parquet_write_failure_keeps_hot_and_manifest(
     assert not list(tmp_path.rglob("*.tmp"))
 
 
+def test_archive_rejects_unsafe_schema_id_path_traversal(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "records.db")
+    store.save(
+        _rec(
+            "r1",
+            extracted_at=datetime(2026, 1, 1, tzinfo=UTC),
+            data={"board": "b", "rank": 1},
+        )
+    )
+    store.close()
+
+    for bad in ("../evil", "a/b", "a\\b", "", "..", "ranking.item/../evil"):
+        with pytest.raises(ValueError, match="Unsafe schema_id"):
+            run_storage_archive(tmp_path, StoragePolicy(), now=NOW, schema_id=bad)
+    assert not (tmp_path / "evil").exists()
+    assert not (tmp_path / "lake").exists()
+
+
+def test_archive_stage3_failure_rerun_recovers_without_duplicate_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yggdrasil.storage.archiver as archiver_mod
+
+    store = RecordStore(tmp_path / "records.db")
+    store.save(
+        _rec(
+            "r1",
+            extracted_at=datetime(2026, 1, 1, tzinfo=UTC),
+            data={"board": "b", "rank": 1},
+        )
+    )
+    store.save(
+        _rec(
+            "r2",
+            extracted_at=datetime(2026, 3, 1, tzinfo=UTC),
+            data={"board": "b", "rank": 2},
+        )
+    )
+    store.close()
+
+    original_delete = archiver_mod._delete_hot_record_ids
+    calls = {"n": 0}
+
+    def _failing_delete(db_path, record_ids):
+        calls["n"] += 1
+        raise RuntimeError("simulated Stage 3 delete failure")
+
+    monkeypatch.setattr(archiver_mod, "_delete_hot_record_ids", _failing_delete)
+    with pytest.raises(RuntimeError, match="simulated Stage 3 delete failure"):
+        run_storage_archive(tmp_path, StoragePolicy(), now=NOW)
+
+    manifest_after_fail = load_manifest(tmp_path)
+    assert sum(
+        b["rows"] for b in manifest_after_fail["watermarks"]["ranking.item"]["batches"]
+    ) == 2
+    pending = tmp_path / "lake" / "archive-pending.json"
+    assert pending.is_file()
+
+    # Hot rows still exist (manifest committed, Stage 3 failed) — add one more old row.
+    store = RecordStore(tmp_path / "records.db")
+    assert len(store.list_by_site("douban")) == 2
+    store.save(
+        _rec(
+            "r3",
+            extracted_at=datetime(2026, 2, 1, tzinfo=UTC),
+            data={"board": "b", "rank": 3},
+        )
+    )
+    store.close()
+
+    monkeypatch.setattr(archiver_mod, "_delete_hot_record_ids", original_delete)
+    report = run_storage_archive(tmp_path, StoragePolicy(), now=NOW)
+    assert report.rows_archived == 1
+    assert report.hot_rows_deleted == 3  # 2 recovered + 1 newly archived
+    assert not pending.exists()
+
+    store = RecordStore(tmp_path / "records.db")
+    try:
+        assert store.list_by_site("douban") == []
+    finally:
+        store.close()
+
+    rows = _read_all_detail_rows(tmp_path, "ranking.item")
+    record_ids = sorted(r["record_id"] for r in rows)
+    assert record_ids == ["r1", "r2", "r3"]
+
+
+def test_archive_streams_in_batches_preserving_all_rows(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "records.db")
+    for idx in range(5):
+        store.save(
+            _rec(
+                f"b{idx}",
+                entity_key=f"e{idx % 2}",
+                extracted_at=datetime(2026, 1, idx + 1, tzinfo=UTC),
+                data={"board": "b", "rank": idx + 1, "metric_value": float(idx + 1)},
+            )
+        )
+    store.close()
+
+    report = run_storage_archive(tmp_path, StoragePolicy(), now=NOW, batch_size=2)
+    assert report.rows_archived == 5
+    assert report.hot_rows_deleted == 5
+    manifest = load_manifest(tmp_path)
+    batches = manifest["watermarks"]["ranking.item"]["batches"]
+    assert len(batches) == 3  # chunks of 2, 2, 1 rows
+    assert len({b["path"] for b in batches}) == 3
+    assert sum(b["rows"] for b in batches) == 5
+    rows = _read_all_detail_rows(tmp_path, "ranking.item")
+    assert sorted(r["record_id"] for r in rows) == [f"b{i}" for i in range(5)]
+
+
 def test_archive_crash_on_manifest_atomic_replace_keeps_everything(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -147,12 +147,16 @@ def append_batch(
     schema_id: str,
     batch: dict[str, Any],
 ) -> None:
-    """Append a committed detail batch record under ``watermarks[schema_id]``."""
+    """Append (or idempotently replace by ``path``) a committed detail batch."""
     watermarks = manifest.setdefault("watermarks", {})
     entry = watermarks.setdefault(
         schema_id, {"archived_before_utc": None, "batches": []}
     )
-    entry.setdefault("batches", []).append(dict(batch))
+    batches = list(entry.get("batches") or [])
+    target_path = batch.get("path")
+    batches = [b for b in batches if b.get("path") != target_path]
+    batches.append(dict(batch))
+    entry["batches"] = batches
 
 
 def upsert_rollup_entry(

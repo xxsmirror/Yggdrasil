@@ -53,6 +53,10 @@ class _ScriptedDownload:
             "Content-Length": str(len(transport.body) - start),
             "Content-Type": "application/pdf",
         }
+        if self.status_code == 206:
+            self.headers["Content-Range"] = (
+                f"bytes {start}-{len(transport.body) - 1}/{len(transport.body)}"
+            )
 
     def iter_chunks(self, chunk_size: int):
         position = self._start
@@ -376,3 +380,362 @@ def test_media_worker_reuses_http_client_stream_get(tmp_path: Path) -> None:
         task_store.close()
         record_store.close()
         event_store.close()
+
+
+# --------------------------------------------------------------------------
+# Slice 12D — H4 / M4 / M5 / L6 hardening
+# --------------------------------------------------------------------------
+
+
+class _SimpleDownload:
+    """Minimal download handle for scripted status/header scenarios."""
+
+    def __init__(self, status_code: int, headers: dict[str, str], body: bytes) -> None:
+        self.status_code = status_code
+        self.headers = headers
+        self._body = body
+
+    def iter_chunks(self, chunk_size: int):
+        for pos in range(0, len(self._body), max(1, chunk_size)):
+            yield self._body[pos : pos + max(1, chunk_size)]
+
+    def close(self) -> None:
+        return None
+
+
+class _CallbackTransport:
+    """Transport delegating each fetch to a scripted callback."""
+
+    def __init__(self, callback) -> None:
+        self._callback = callback
+        self.calls: list[dict[str, str]] = []
+
+    def fetch(self, url: str, *, headers: dict[str, str], timeout: float = 60.0) -> object:
+        self.calls.append(dict(headers))
+        return self._callback(url, dict(headers), len(self.calls))
+
+
+def _enqueue_custom(
+    task_store: TaskStore,
+    task_id: str,
+    url: str,
+    body: bytes,
+    *,
+    site_id: str = "target_media_pipeline",
+    expected_size: int | None = None,
+    expected_sha256: str | None = None,
+) -> None:
+    task_store.enqueue(
+        Task(
+            task_id=task_id,
+            site_id=site_id,
+            worker_type="media",
+            action="download",
+            target_url=url,
+            params={
+                "url": url,
+                "content_type": "application/pdf",
+                "expected_size": len(body) if expected_size is None else expected_size,
+                "expected_sha256": (
+                    expected_sha256
+                    if expected_sha256 is not None
+                    else hashlib.sha256(body).hexdigest()
+                ),
+            },
+            idempotency_key=f"media:{site_id}:{task_id}:{url}",
+            priority=80,
+            max_attempts=3,
+            next_run_at=NOW,
+            created_at=NOW,
+            updated_at=NOW,
+        ),
+        now=NOW,
+    )
+
+
+def test_downloader_commit_streams_without_reading_whole_part(
+    tmp_path: Path, monkeypatch
+) -> None:
+    body = _make_body(1_000_000)
+    env = _Env(tmp_path, ScriptedRangeTransport(body), chunk_size=64 * 1024)
+    try:
+        _enqueue_media(env.task_store, "https://media.test/huge.pdf", body=body)
+        original_read_bytes = Path.read_bytes
+
+        def _guarded_read_bytes(self: Path) -> bytes:
+            if self.suffix == ".part":
+                raise AssertionError("commit must stream the part file, not read_bytes()")
+            return original_read_bytes(self)
+
+        monkeypatch.setattr(Path, "read_bytes", _guarded_read_bytes)
+        env.worker.run_once(now=NOW)
+        monkeypatch.setattr(Path, "read_bytes", original_read_bytes)
+        task = env.task_store.list_tasks(limit=1)[0]
+        assert task.status == "succeeded"
+        artifacts = list(env.store.root.rglob("*.pdf"))
+        assert len(artifacts) == 1
+        assert artifacts[0].stat().st_size == len(body)
+        assert (
+            hashlib.sha256(artifacts[0].read_bytes()).hexdigest()
+            == hashlib.sha256(body).hexdigest()
+        )
+    finally:
+        env.close()
+
+
+def test_media_worker_isolates_http_clients_per_site(
+    tmp_path: Path, monkeypatch
+) -> None:
+    import yggdrasil.runtime.plugin_loader as plugin_loader
+
+    class _FakeManifest:
+        def __init__(self, site_id: str) -> None:
+            self.site_id = site_id
+            self.pool = None
+
+        def archetype_for(self, schema_id: str) -> None:
+            return None
+
+    class _SiteClient:
+        def __init__(self, site_id: str, body: bytes) -> None:
+            self.site_id = site_id
+            self.body = body
+            self.calls: list[str] = []
+
+        def stream_get(self, url, *, headers, chunk_size, timeout):
+            self.calls.append(url)
+            return StreamedResponse(
+                200,
+                {
+                    "Content-Length": str(len(self.body)),
+                    "Content-Type": "application/pdf",
+                },
+                iter([self.body]),
+                None,
+            )
+
+    bodies = {
+        "site_a": b"A" * 512,
+        "site_b": b"B" * 512,
+    }
+    clients: dict[str, _SiteClient] = {}
+
+    def _fake_load_manifest(sites_dir, site_id):
+        return _FakeManifest(site_id)
+
+    def _fake_build_context(manifest, **kwargs):
+        client = clients.setdefault(
+            manifest.site_id, _SiteClient(manifest.site_id, bodies[manifest.site_id])
+        )
+        return type("_Ctx", (), {"http": staticmethod(lambda: client)})()
+
+    monkeypatch.setattr(plugin_loader, "load_manifest", _fake_load_manifest)
+    monkeypatch.setattr(plugin_loader, "build_capability_context", _fake_build_context)
+
+    task_store = TaskStore(tmp_path / "tasks.db")
+    store = ArtifactStore(tmp_path / "artifacts")
+    record_store = RecordStore(tmp_path / "records.db")
+    event_store = EventStore(tmp_path / "events.db")
+    worker = MediaWorker(
+        task_store=task_store,
+        artifact_store=store,
+        record_store=record_store,
+        event_store=event_store,
+        sites_dir=tmp_path / "sites",
+        lease_owner="media-multi",
+    )
+    try:
+        _enqueue_custom(
+            task_store, "media-a", "https://a.test/file.pdf", bodies["site_a"], site_id="site_a"
+        )
+        _enqueue_custom(
+            task_store, "media-b", "https://b.test/file.pdf", bodies["site_b"], site_id="site_b"
+        )
+        processed = worker.run_until_empty(now=NOW)
+        assert {t.site_id for t in processed} == {"site_a", "site_b"}
+        assert task_store.count_by_status("succeeded") == 2
+        assert clients["site_a"].calls == ["https://a.test/file.pdf"]
+        assert clients["site_b"].calls == ["https://b.test/file.pdf"]
+        assert set(worker._downloaders) == {"site_a", "site_b"}
+        assert worker._downloaders["site_a"] is not worker._downloaders["site_b"]
+        assert worker._clients["site_a"] is not worker._clients["site_b"]
+    finally:
+        task_store.close()
+        record_store.close()
+        event_store.close()
+
+
+def test_media_retry_rerun_does_not_duplicate_records(tmp_path: Path) -> None:
+    body = _make_body(1_024)
+    env = _Env(tmp_path, ScriptedRangeTransport(body))
+    try:
+        url = "https://media.test/same.pdf"
+        _enqueue_custom(env.task_store, "dup-1", url, body)
+        _enqueue_custom(env.task_store, "dup-2", url, body)
+        processed = env.worker.run_until_empty(now=NOW)
+        assert len(processed) == 2
+        assert env.task_store.count_by_status("succeeded") == 2
+        records = env.record_store.list_by_site("target_media_pipeline")
+        assert len(records) == 1
+    finally:
+        env.close()
+
+
+def test_http_416_with_complete_part_commits_without_redownload(tmp_path: Path) -> None:
+    body = _make_body(2_048)
+
+    def _fetch(url, headers, call_no):
+        return _SimpleDownload(
+            416, {"Content-Range": f"bytes */{len(body)}"}, b""
+        )
+
+    transport = _CallbackTransport(_fetch)
+    env = _Env(tmp_path, transport)  # type: ignore[arg-type]
+    try:
+        task_id = "media-416-complete"
+        part = env.store.root / ".parts" / f"{task_id}.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(body)
+        _enqueue_custom(
+            env.task_store,
+            task_id,
+            "https://media.test/complete.pdf",
+            body,
+        )
+        env.worker.run_once(now=NOW)
+        task = env.task_store.get_task(task_id)
+        assert task is not None and task.status == "succeeded"
+        assert transport.calls == [{"Range": f"bytes={len(body)}-"}]
+        artifacts = list(env.store.root.rglob("*.pdf"))
+        assert len(artifacts) == 1 and artifacts[0].read_bytes() == body
+        assert not part.exists()
+    finally:
+        env.close()
+
+
+def test_http_416_invalid_part_falls_back_to_zero_once(tmp_path: Path) -> None:
+    body = _make_body(2_048)
+
+    def _fetch(url, headers, call_no):
+        if call_no == 1:
+            return _SimpleDownload(
+                416, {"Content-Range": f"bytes */{len(body)}"}, b""
+            )
+        return _SimpleDownload(
+            200,
+            {"Content-Length": str(len(body)), "Content-Type": "application/pdf"},
+            body,
+        )
+
+    transport = _CallbackTransport(_fetch)
+    env = _Env(tmp_path, transport)  # type: ignore[arg-type]
+    try:
+        task_id = "media-416-fallback"
+        part = env.store.root / ".parts" / f"{task_id}.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"stale")
+        _enqueue_custom(env.task_store, task_id, "https://media.test/fallback.pdf", body)
+        env.worker.run_once(now=NOW)
+        task = env.task_store.get_task(task_id)
+        assert task is not None and task.status == "succeeded"
+        assert transport.calls == [{"Range": "bytes=5-"}, {}]
+        artifacts = list(env.store.root.rglob("*.pdf"))
+        assert len(artifacts) == 1 and artifacts[0].read_bytes() == body
+    finally:
+        env.close()
+
+
+def test_http_416_fallback_at_most_once(tmp_path: Path) -> None:
+    body = _make_body(1_000)
+
+    def _fetch(url, headers, call_no):
+        return _SimpleDownload(416, {"Content-Range": "bytes */999"}, b"")
+
+    transport = _CallbackTransport(_fetch)
+    env = _Env(tmp_path, transport)  # type: ignore[arg-type]
+    try:
+        task_id = "media-416-loop"
+        part = env.store.root / ".parts" / f"{task_id}.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"stale")
+        _enqueue_custom(env.task_store, task_id, "https://media.test/loop.pdf", body)
+        env.worker.run_once(now=NOW)
+        task = env.task_store.get_task(task_id)
+        assert task is not None and task.status == "retry_wait"
+        assert "416" in (task.last_error or "")
+        assert transport.calls == [{"Range": "bytes=5-"}, {}]
+    finally:
+        env.close()
+
+
+def test_resume_rejects_content_range_offset_mismatch(tmp_path: Path) -> None:
+    def _fetch(url, headers, call_no):
+        return _SimpleDownload(
+            206,
+            {
+                "Content-Range": "bytes 0-99/1000",
+                "Content-Length": "100",
+                "Content-Type": "application/pdf",
+            },
+            b"x" * 100,
+        )
+
+    transport = _CallbackTransport(_fetch)
+    env = _Env(tmp_path, transport)  # type: ignore[arg-type]
+    try:
+        task_id = "media-range-mismatch"
+        part = env.store.root / ".parts" / f"{task_id}.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"a" * 100)
+        _enqueue_custom(
+            env.task_store,
+            task_id,
+            "https://media.test/mismatch.pdf",
+            b"b" * 1000,
+            expected_size=1000,
+            expected_sha256="0" * 64,
+        )
+        env.worker.run_once(now=NOW)
+        task = env.task_store.get_task(task_id)
+        assert task is not None and task.status == "retry_wait"
+        assert "Content-Range start 0 != resume offset 100" in (task.last_error or "")
+        assert list(env.store.root.rglob("*.pdf")) == []
+        assert not part.exists()
+    finally:
+        env.close()
+
+
+def test_resume_rejects_inconsistent_content_range_and_length(tmp_path: Path) -> None:
+    def _fetch(url, headers, call_no):
+        return _SimpleDownload(
+            206,
+            {
+                "Content-Range": "bytes 100-199/200",
+                "Content-Length": "50",
+                "Content-Type": "application/pdf",
+            },
+            b"x" * 50,
+        )
+
+    transport = _CallbackTransport(_fetch)
+    env = _Env(tmp_path, transport)  # type: ignore[arg-type]
+    try:
+        task_id = "media-length-mismatch"
+        part = env.store.root / ".parts" / f"{task_id}.part"
+        part.parent.mkdir(parents=True, exist_ok=True)
+        part.write_bytes(b"a" * 100)
+        _enqueue_custom(
+            env.task_store,
+            task_id,
+            "https://media.test/length.pdf",
+            b"b" * 200,
+            expected_size=200,
+            expected_sha256="0" * 64,
+        )
+        env.worker.run_once(now=NOW)
+        task = env.task_store.get_task(task_id)
+        assert task is not None and task.status == "retry_wait"
+        assert "inconsistent with Content-Range" in (task.last_error or "")
+        assert list(env.store.root.rglob("*.pdf")) == []
+    finally:
+        env.close()

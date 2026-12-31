@@ -22,6 +22,7 @@ from typing import Any
 
 from yggdrasil.storage.artifact_store import (
     META_SUFFIX,
+    PARTS_DIR_NAME,
     RETENTION_DIAGNOSTIC,
     RETENTION_NORMAL,
     ArtifactStore,
@@ -278,6 +279,8 @@ class GCReport:
     ttl_bytes_freed: int = 0
     quota_artifacts_evicted: int = 0
     quota_bytes_evicted: int = 0
+    orphan_parts_deleted: int = 0
+    orphan_part_bytes_freed: int = 0
     tasks_deleted: int = 0
     events_deleted: int = 0
     db_bytes_reclaimed: int = 0
@@ -287,11 +290,19 @@ class GCReport:
 
     @property
     def files_deleted(self) -> int:
-        return self.ttl_artifacts_deleted + self.quota_artifacts_evicted
+        return (
+            self.ttl_artifacts_deleted
+            + self.quota_artifacts_evicted
+            + self.orphan_parts_deleted
+        )
 
     @property
     def artifacts_bytes_freed(self) -> int:
-        return self.ttl_bytes_freed + self.quota_bytes_evicted
+        return (
+            self.ttl_bytes_freed
+            + self.quota_bytes_evicted
+            + self.orphan_part_bytes_freed
+        )
 
     @property
     def rows_deleted(self) -> int:
@@ -339,6 +350,11 @@ def _gc_artifacts(
     for p in sorted(artifacts_root.rglob("*")):
         if not p.is_file() or p.name.endswith(META_SUFFIX):
             continue
+        rel_parts = p.relative_to(artifacts_root).parts
+        if rel_parts and rel_parts[0] == PARTS_DIR_NAME:
+            # In-flight/resumable .part files are handled by _gc_orphan_parts
+            # with a dedicated cooldown so active downloads are never evicted.
+            continue
         st = p.stat()
         entries.append(
             (p, st.st_size, _snapshot_mtime(p), store.get_retention_class(p))
@@ -385,6 +401,35 @@ def _gc_artifacts(
                 d.rmdir()
             except OSError:
                 pass  # non-empty directory -> expected, keep
+
+
+def _gc_orphan_parts(
+    root: Path, pol: StoragePolicy, ts: datetime, dry_run: bool, report: GCReport
+) -> None:
+    """Remove orphaned ``.part`` files older than the cooldown threshold.
+
+    Active downloads keep updating the part file mtime; only files untouched
+    for at least ``orphan_part_ttl_hours`` are considered abandoned.
+    """
+    parts_dir = root / "artifacts" / PARTS_DIR_NAME
+    if not parts_dir.is_dir():
+        return
+    cutoff = ts - timedelta(hours=pol.orphan_part_ttl_hours)
+    for p in sorted(parts_dir.rglob("*.part")):
+        if not p.is_file():
+            continue
+        try:
+            st = p.stat()
+            mtime = datetime.fromtimestamp(st.st_mtime, tz=UTC)
+        except OSError:
+            continue
+        if mtime >= cutoff:
+            continue  # still within cooldown (likely an active download)
+        report.orphan_parts_deleted += 1
+        report.orphan_part_bytes_freed += st.st_size
+        report.deleted_paths.append(p.relative_to(root).as_posix())
+        if not dry_run:
+            p.unlink(missing_ok=True)
 
 
 def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
@@ -487,6 +532,7 @@ def _run_storage_gc_impl(
     report = GCReport(dry_run=dry_run)
 
     _gc_artifacts(root, pol, ts, dry_run, report)
+    _gc_orphan_parts(root, pol, ts, dry_run, report)
 
     task_cutoff = (ts - timedelta(days=pol.succeeded_task_ttl_days)).isoformat()
     event_cutoff = (ts - timedelta(days=pol.event_ttl_days)).isoformat()

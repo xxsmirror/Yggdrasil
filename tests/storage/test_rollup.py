@@ -257,3 +257,125 @@ def test_text_archive_rollup_skips_numeric_aggregation(tmp_path: Path) -> None:
         for p in (tmp_path / "lake").rglob("*") if p.is_file()
     }
     assert before_files == after_files
+
+
+def test_rollup_rejects_unsafe_schema_id(tmp_path: Path) -> None:
+    for bad in ("../evil", "a/b", "a\\b", "", "..", "ranking.item/../evil"):
+        with pytest.raises(ValueError, match="Unsafe schema_id"):
+            run_storage_rollup(tmp_path, StoragePolicy(), now=NOW, schema_id=bad)
+    assert not (tmp_path / "lake").exists()
+
+
+def test_daily_rollup_manifest_failure_rolls_back_and_keeps_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yggdrasil.storage.rollup as rollup_mod
+
+    _save_many(
+        tmp_path,
+        [
+            ("old_a", "ranking.intraday", "x", datetime(2026, 9, 1, 1, tzinfo=UTC),
+             {"board": "b1", "rank": 5, "metric_value": 10.0}),
+            ("old_b", "ranking.intraday", "x", datetime(2026, 9, 1, 13, tzinfo=UTC),
+             {"board": "b1", "rank": 1, "metric_value": 20.0}),
+        ],
+    )
+    run_storage_archive(tmp_path, StoragePolicy(), now=NOW)
+    manifest_before = manifest_path(tmp_path).read_bytes()
+    detail_before = sorted((tmp_path / "lake/records").rglob("*.parquet"))
+    assert detail_before
+
+    original_save = rollup_mod.save_manifest
+
+    def _failing_save(*args, **kwargs):
+        raise RuntimeError("simulated manifest save failure")
+
+    monkeypatch.setattr(rollup_mod, "save_manifest", _failing_save)
+    with pytest.raises(RuntimeError, match="simulated manifest save failure"):
+        run_storage_rollup(tmp_path, StoragePolicy(), now=NOW)
+
+    # Old detail files untouched, manifest byte-identical, no partial rollup files.
+    assert sorted((tmp_path / "lake/records").rglob("*.parquet")) == detail_before
+    assert manifest_path(tmp_path).read_bytes() == manifest_before
+    rollup_dir = tmp_path / "lake/rollups"
+    assert not list(rollup_dir.rglob("*.parquet")) if rollup_dir.is_dir() else True
+    assert not list((tmp_path / "lake").rglob("*.bak"))
+
+    # Retry succeeds cleanly (no double counting from the rolled-back attempt).
+    monkeypatch.setattr(rollup_mod, "save_manifest", original_save)
+    report = run_storage_rollup(tmp_path, StoragePolicy(), now=NOW)
+    assert report.daily_rows == 1
+    path = tmp_path / "lake/rollups/schema_id=ranking.intraday/granularity=daily/year=2026.parquet"
+    row = pq.read_table(str(path)).to_pylist()[0]
+    assert row["sample_count"] == 2
+    assert row["min_metric"] == 10.0 and row["max_metric"] == 20.0
+    assert row["avg_metric"] == 15.0
+    assert list((tmp_path / "lake/records").rglob("*.parquet")) == []
+
+
+def test_daily_rollup_accumulates_same_day_buckets(tmp_path: Path) -> None:
+    _save_many(
+        tmp_path,
+        [
+            ("d1", "ranking.intraday", "x", datetime(2026, 9, 1, 1, tzinfo=UTC),
+             {"board": "b1", "rank": 5, "metric_value": 10.0}),
+            ("d2", "ranking.intraday", "x", datetime(2026, 9, 1, 13, tzinfo=UTC),
+             {"board": "b1", "rank": 1, "metric_value": 20.0}),
+        ],
+    )
+    run_storage_archive(tmp_path, StoragePolicy(), now=NOW)
+    run_storage_rollup(tmp_path, StoragePolicy(), now=NOW, batch_size=1)
+    path = tmp_path / "lake/rollups/schema_id=ranking.intraday/granularity=daily/year=2026.parquet"
+    first = pq.read_table(str(path)).to_pylist()
+    assert len(first) == 1
+    assert first[0]["sample_count"] == 2 and first[0]["avg_metric"] == 15.0
+
+    # A late-arriving row for the SAME day must accumulate, not overwrite.
+    _save_many(
+        tmp_path,
+        [
+            ("d3", "ranking.intraday", "x", datetime(2026, 9, 1, 15, tzinfo=UTC),
+             {"board": "b1", "rank": 2, "metric_value": 30.0}),
+        ],
+    )
+    run_storage_archive(tmp_path, StoragePolicy(), now=NOW)
+    report = run_storage_rollup(tmp_path, StoragePolicy(), now=NOW, batch_size=1)
+    assert report.daily_rows == 1
+    rows = pq.read_table(str(path)).to_pylist()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["sample_count"] == 3
+    assert row["min_metric"] == 10.0 and row["max_metric"] == 30.0
+    assert row["avg_metric"] == pytest.approx(20.0)
+    assert row["first_metric"] == 10.0 and row["last_metric"] == 30.0
+
+
+def test_monthly_rollup_streams_small_batches_to_same_golden(tmp_path: Path) -> None:
+    _save_many(
+        tmp_path,
+        [
+            ("m_aug", "ranking.item", "e1", datetime(2026, 8, 20, 10, tzinfo=UTC),
+             {"board": "b1", "rank": 7, "metric_value": 100.0}),
+            ("m_s1", "ranking.item", "e1", datetime(2026, 9, 10, 10, tzinfo=UTC),
+             {"board": "b1", "rank": 1, "metric_value": 90.0}),
+            ("m_s2", "ranking.item", "e1", datetime(2026, 9, 10, 12, tzinfo=UTC),
+             {"board": "b1", "rank": 3, "metric_value": 80.0}),
+            ("m_s3", "ranking.item", "e1", datetime(2026, 9, 11, 8, tzinfo=UTC),
+             {"board": "b1", "rank": 2, "metric_value": None}),
+            ("m_s4", "ranking.item", "e1", datetime(2026, 9, 15, 9, tzinfo=UTC),
+             {"board": "b1", "rank": 5, "metric_value": 50.0}),
+        ],
+    )
+    run_storage_archive(tmp_path, StoragePolicy(), now=NOW, batch_size=2)
+    report = run_storage_rollup(tmp_path, StoragePolicy(), now=NOW, batch_size=1)
+    assert report.monthly_rollups_written == 1
+    assert report.monthly_rows == 2
+    sep_path = tmp_path / "lake/rollups/schema_id=ranking.item/granularity=monthly/year=2026.parquet"
+    rows = pq.read_table(str(sep_path)).to_pylist()
+    sep = _find_row(rows, entity_key="e1", month="2026-09")
+    assert sep["min_rank"] == 1 and sep["max_rank"] == 5
+    assert sep["avg_rank"] == pytest.approx(2.75)
+    assert sep["min_metric"] == 50.0 and sep["max_metric"] == 90.0
+    assert sep["avg_metric"] == pytest.approx(220.0 / 3.0)
+    assert sep["first_metric"] == 90.0 and sep["last_metric"] == 50.0
+    assert sep["days_seen"] == 3 and sep["sample_count"] == 4

@@ -124,3 +124,65 @@ def test_tasks_purge_apply_deletes_only_matching_rows(tmp_path: Path) -> None:
         ]
     finally:
         store.close()
+
+
+def test_tasks_purge_apply_without_filters_is_refused(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _seed(data_dir)
+    runner = CliRunner()
+
+    res = runner.invoke(
+        app,
+        ["--data-dir", str(data_dir), "tasks", "purge", "--apply"],
+    )
+    assert res.exit_code != 0
+    assert "refused" in res.output
+    assert "--all" in res.output
+
+    store = TaskStore(data_dir / "tasks.db")
+    try:
+        assert store.count_all() == 5
+    finally:
+        store.close()
+
+
+def test_tasks_purge_all_flag_allows_unfiltered_apply(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _seed(data_dir)
+    runner = CliRunner()
+
+    res = runner.invoke(
+        app,
+        ["--data-dir", str(data_dir), "tasks", "purge", "--all", "--apply"],
+    )
+    assert res.exit_code == 0, res.output
+    assert "deleted 5 task(s)" in res.output
+
+    store = TaskStore(data_dir / "tasks.db")
+    try:
+        assert store.count_all() == 0
+    finally:
+        store.close()
+
+
+def test_task_store_delete_tasks_requires_filter_or_explicit_allow(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    _seed(data_dir)
+
+    store = TaskStore(data_dir / "tasks.db")
+    try:
+        try:
+            store.delete_tasks()
+            raise AssertionError("unfiltered delete_tasks must be refused")
+        except ValueError as exc:
+            assert "allow_unfiltered" in str(exc)
+        assert store.count_all() == 5
+        assert store.delete_tasks(allow_unfiltered=True) == 5
+        assert store.count_all() == 0
+    finally:
+        store.close()

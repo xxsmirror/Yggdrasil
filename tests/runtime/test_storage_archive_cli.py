@@ -66,6 +66,34 @@ def test_cli_archive_rollup_and_stats(tmp_path: Path) -> None:
     assert "rollups: files=1" in res_stats.output
 
 
+def test_cli_storage_rejects_unsafe_schema_id_path_traversal(tmp_path: Path) -> None:
+    store = RecordStore(tmp_path / "records.db")
+    store.save(
+        Record(
+            record_id="old_1", site_id="douban", task_id="t1",
+            schema_id="ranking.item", schema_version="1.0", entity_key="b1",
+            content_hash=hashlib.sha256(b"old_1").hexdigest(),
+            data={"board": "book", "rank": 1},
+            extracted_at=datetime(2026, 1, 5, tzinfo=UTC),
+        )
+    )
+    store.close()
+
+    runner = CliRunner()
+    for cmd in ("archive", "rollup"):
+        res = runner.invoke(
+            app,
+            [
+                "--data-dir", str(tmp_path), "storage", cmd,
+                "--schema", "../evil",
+            ],
+        )
+        assert res.exit_code == 1, res.output
+        assert "Unsafe schema_id" in res.output
+    assert not (tmp_path / "evil").exists()
+    assert not (tmp_path.parent / "evil").exists()
+
+
 def test_cli_archive_missing_pyarrow_friendly_exit(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

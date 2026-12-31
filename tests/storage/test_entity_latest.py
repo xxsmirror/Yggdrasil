@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import sqlite3
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 import yaml
 
 from yggdrasil.contracts.record import Record
@@ -156,6 +158,64 @@ def test_entity_latest_backfills_legacy_db_once(tmp_path: Path) -> None:
         assert len(rs3.list_entity_latest(site_id="demo")) == 2
     finally:
         rs3.close()
+
+
+def test_entity_latest_does_not_regress_on_out_of_order_extracted_at(
+    tmp_path: Path,
+) -> None:
+    rs = RecordStore(tmp_path / "records.db")
+    try:
+        rs.save(_rec("newer", "e1", 2, extracted_at=T0 + timedelta(hours=5)))
+        rs.save(_rec("older", "e1", 1, extracted_at=T0 + timedelta(hours=1)))
+        anchor = rs.get_entity_latest("demo", "ranking.item", "e1")
+        assert anchor is not None
+        assert anchor.record_id == "newer"
+        assert anchor.extracted_at == T0 + timedelta(hours=5)
+        # The older record row is still persisted; only the anchor stays monotonic.
+        assert len(rs.list_by_site("demo")) == 2
+
+        # Equal extracted_at is allowed to update (deterministic last-write-wins).
+        rs.save(_rec("same-ts", "e1", 3, extracted_at=T0 + timedelta(hours=5)))
+        updated = rs.get_entity_latest("demo", "ranking.item", "e1")
+        assert updated is not None and updated.record_id == "same-ts"
+    finally:
+        rs.close()
+
+
+def test_metadata_migration_rolls_back_atomically_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yggdrasil.storage.record_store as record_store_mod
+
+    db_path = tmp_path / "records.db"
+    _build_legacy_db(db_path)
+
+    def _boom(*args: object, **kwargs: object) -> str:
+        raise RuntimeError("simulated crash during backfill")
+
+    monkeypatch.setattr(record_store_mod, "resolve_pool", _boom)
+    with pytest.raises(RuntimeError, match="simulated crash during backfill"):
+        RecordStore(db_path)
+    gc.collect()
+
+    conn = sqlite3.connect(str(db_path))
+    try:
+        columns = {
+            str(row[1]) for row in conn.execute("PRAGMA table_info(records);").fetchall()
+        }
+        assert "pool" not in columns
+        assert "archetype" not in columns
+        assert conn.execute("SELECT COUNT(*) FROM records").fetchone()[0] == 3
+    finally:
+        conn.close()
+
+    monkeypatch.undo()
+    rs = RecordStore(db_path)
+    try:
+        anchor = rs.get_entity_latest("demo", "ranking.item", "e1")
+        assert anchor is not None and anchor.record_id == "new-1"
+    finally:
+        rs.close()
 
 
 def test_watch_diff_survives_records_archival_without_false_new(tmp_path: Path) -> None:

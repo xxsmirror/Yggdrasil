@@ -482,8 +482,20 @@ def tasks_purge(
         "--apply",
         help="Actually delete matching tasks (default is dry-run preview only).",
     ),
+    all_tasks: bool = typer.Option(
+        False,
+        "--all",
+        help="Explicitly confirm an unfiltered purge of ALL tasks (requires --apply).",
+    ),
 ) -> None:
     """Preview or delete matching tasks (dry-run by default; pass --apply)."""
+    has_filter = any(value for value in (status, worker, action, site))
+    if apply and not has_filter and not all_tasks:
+        typer.echo(
+            "tasks purge refused: unfiltered deletion of all tasks requires "
+            "--all together with --apply (or provide --status/--worker/--action/--site)."
+        )
+        raise typer.Exit(code=1)
     store = _task_store()
     try:
         groups = store.count_purge_groups(
@@ -500,7 +512,11 @@ def tasks_purge(
             typer.echo(f"total matched: {total}")
             return
         deleted = store.delete_tasks(
-            status=status, worker_type=worker, action=action, site_id=site
+            status=status,
+            worker_type=worker,
+            action=action,
+            site_id=site,
+            allow_unfiltered=all_tasks,
         )
         typer.echo(f"tasks purge applied: deleted {deleted} task(s)")
     finally:

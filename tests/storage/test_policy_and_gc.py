@@ -346,3 +346,30 @@ def test_gc_supports_db_subfolder_location(tmp_path: Path) -> None:
     conn = sqlite3.connect(str(db_dir / "tasks.db"))
     assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
     conn.close()
+
+
+def test_gc_cleans_stale_orphan_parts_and_keeps_active_parts(tmp_path: Path) -> None:
+    parts = tmp_path / "artifacts" / ".parts"
+    parts.mkdir(parents=True)
+    stale = parts / "stale-task.part"
+    stale.write_bytes(b"x" * 1234)
+    _age_file(stale, NOW - timedelta(hours=48))
+    active = parts / "active-task.part"
+    active.write_bytes(b"y" * 50)
+    _age_file(active, NOW - timedelta(minutes=5))
+
+    pol = StoragePolicy(orphan_part_ttl_hours=24, artifact_max_bytes=10)
+
+    dry = run_storage_gc(tmp_path, pol, dry_run=True, now=NOW)
+    assert dry.orphan_parts_deleted == 1
+    assert dry.orphan_part_bytes_freed == 1234
+    assert dry.files_deleted == 1 and dry.artifacts_bytes_freed == 1234
+    assert stale.exists() and active.exists()
+
+    report = run_storage_gc(tmp_path, pol, now=NOW)
+    assert report.orphan_parts_deleted == 1
+    assert report.orphan_part_bytes_freed == 1234
+    assert report.quota_artifacts_evicted == 0  # active .part is not quota-evicted
+    assert report.to_dict()["orphan_parts_deleted"] == 1
+    assert not stale.exists()
+    assert active.exists()

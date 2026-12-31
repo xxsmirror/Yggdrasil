@@ -26,8 +26,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
-import uuid
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field
@@ -58,6 +58,60 @@ PROMOTED_DATA_KEYS = (
 )
 LAKE_TIER_COLD = "cold"
 GRANULARITY_DETAIL = "detail"
+PENDING_ARCHIVE_FILENAME = "archive-pending.json"
+DEFAULT_ARCHIVE_BATCH_SIZE = 2000
+_SCHEMA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+def validate_schema_id(schema_id: str) -> str:
+    """Validate a ``schema_id`` before it is used in any lake path segment."""
+    if not isinstance(schema_id, str) or not schema_id:
+        raise ValueError(f"Unsafe schema_id: {schema_id!r}")
+    if (
+        ".." in schema_id
+        or "/" in schema_id
+        or "\\" in schema_id
+        or ":" in schema_id
+        or "\x00" in schema_id
+    ):
+        raise ValueError(
+            f"Unsafe schema_id (path traversal/separator rejected): {schema_id!r}"
+        )
+    if not _SCHEMA_ID_RE.match(schema_id):
+        raise ValueError(f"Unsafe schema_id (invalid characters): {schema_id!r}")
+    return schema_id
+
+
+def _validate_site_segment(site_id: str) -> str:
+    """Reject path traversal in the ``site_id`` path component used by entity cards."""
+    if not site_id or site_id in (".", "..") or "/" in site_id or "\\" in site_id:
+        raise ValueError(f"Unsafe site_id path segment: {site_id!r}")
+    if ".." in site_id:
+        raise ValueError(f"Unsafe site_id path segment: {site_id!r}")
+    return site_id
+
+
+def _sha256_file(path: Path, chunk_size: int = 1 << 20) -> str:
+    """Compute SHA-256 of an on-disk file in fixed-size chunks (constant memory)."""
+    hasher = hashlib.sha256()
+    step = max(1, chunk_size)
+    with path.open("rb") as fh:
+        while True:
+            block = fh.read(step)
+            if not block:
+                break
+            hasher.update(block)
+    return hasher.hexdigest()
+
+
+def _stable_batch_id(schema_id: str, record_ids: list[str]) -> str:
+    """Deterministic batch id derived from the archived record_id set."""
+    hasher = hashlib.sha256()
+    hasher.update(schema_id.encode("utf-8"))
+    for record_id in sorted(str(rid) for rid in record_ids):
+        hasher.update(b"\x00")
+        hasher.update(record_id.encode("utf-8"))
+    return "batch-" + hasher.hexdigest()[:24]
 
 
 def _require_pyarrow() -> tuple[Any, Any]:
@@ -239,7 +293,7 @@ def write_parquet_atomic(
             except OSError:
                 pass
         raise
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    digest = _sha256_file(target)
     return digest, target.stat().st_size
 
 
@@ -338,8 +392,10 @@ def update_entity_cards(
     """
     grouped: dict[tuple[str, str], dict[tuple[str, str, str], dict[str, Any]]] = defaultdict(dict)
     for row in rows:
-        key = (row["site_id"], row["schema_id"], row["entity_key"])
-        bucket = grouped[(row["schema_id"], row["site_id"])]
+        schema_segment = validate_schema_id(str(row["schema_id"]))
+        site_segment = _validate_site_segment(str(row["site_id"]))
+        key = (site_segment, schema_segment, row["entity_key"])
+        bucket = grouped[(schema_segment, site_segment)]
         card = _entity_card_from_row(row)
         bucket[key] = _merge_card(bucket.get(key), card)
 
@@ -438,6 +494,76 @@ class ArchiveReport:
         return asdict(self)
 
 
+def _pending_archive_path(root: Path) -> Path:
+    return lake_root(root) / PENDING_ARCHIVE_FILENAME
+
+
+def _write_pending_archive(root: Path, payload: dict[str, Any]) -> Path:
+    """Atomically write the pending-hot-deletion journal before manifest commit."""
+    target = _pending_archive_path(root)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.with_name(target.name + ".tmp")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return target
+
+
+def _recover_pending_archive(
+    root: Path,
+    manifest: dict[str, Any],
+    db_path: Path,
+    *,
+    report: ArchiveReport,
+) -> None:
+    """Finish or discard an interrupted Stage 3 hot-row deletion.
+
+    If the pending batches were already committed to ``manifest.json``, delete
+    their exact hot ``record_ids`` now (idempotent); if the manifest was never
+    committed (crash before manifest replace), discard the journal and leave
+    hot rows untouched (orphan Parquet files are ignored by readers).
+    """
+    pending_path = _pending_archive_path(root)
+    if not pending_path.is_file():
+        return
+    try:
+        payload = json.loads(pending_path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("pending archive journal is not a JSON object")
+    except Exception as exc:
+        pending_path.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"invalid pending archive journal {pending_path}: {exc}"
+        ) from exc
+
+    committed = True
+    for item in payload.get("batches") or []:
+        sid = str(item.get("schema_id", ""))
+        entry = (manifest.get("watermarks") or {}).get(sid) or {}
+        known = {
+            (b.get("batch_id"), b.get("path"))
+            for b in (entry.get("batches") or [])
+        }
+        if (item.get("batch_id"), item.get("path")) not in known:
+            committed = False
+            break
+    record_ids = [str(rid) for rid in (payload.get("record_ids") or [])]
+    if committed and record_ids:
+        report.hot_rows_deleted += _delete_hot_record_ids(db_path, record_ids)
+    pending_path.unlink(missing_ok=True)
+
+
 def run_storage_archive(
     data_dir: str | Path,
     policy: StoragePolicy | None = None,
@@ -446,6 +572,7 @@ def run_storage_archive(
     now: datetime | None = None,
     older_than_days: int | None = None,
     schema_id: str | None = None,
+    batch_size: int = DEFAULT_ARCHIVE_BATCH_SIZE,
 ) -> ArchiveReport:
     """Run cold archive under the cross-process maintenance lock (unless ``dry_run``)."""
     root = Path(data_dir)
@@ -458,7 +585,59 @@ def run_storage_archive(
             now=now,
             older_than_days=older_than_days,
             schema_id=schema_id,
+            batch_size=batch_size,
         )
+
+
+def _archive_dry_run(
+    conn: sqlite3.Connection,
+    schema_ids: list[str],
+    pol: StoragePolicy,
+    ts: datetime,
+    older_than_days: int | None,
+    step: int,
+    report: ArchiveReport,
+) -> ArchiveReport:
+    """Stream hot rows in cursor chunks and preview archive counts (read-only)."""
+    for sid in schema_ids:
+        ret_pol = pol.resolve(schema_id=sid)
+        days = older_than_days if older_than_days is not None else ret_pol.hot_days
+        cutoff_dt = ts - timedelta(days=days)
+        cutoff_iso = cutoff_dt.isoformat()
+        report.cutoff_by_schema[sid] = cutoff_iso
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT record_id, site_id, schema_id, entity_key, extracted_at "
+            "FROM records WHERE schema_id = ? AND extracted_at < ? "
+            "ORDER BY extracted_at ASC, record_id ASC;",
+            (sid, cutoff_iso),
+        )
+        count = 0
+        months: set[tuple[int, int]] = set()
+        entity_keys: set[tuple[str, str, str]] = set()
+        while True:
+            chunk = cur.fetchmany(step)
+            if not chunk:
+                break
+            count += len(chunk)
+            for row in chunk:
+                dt = _to_utc(datetime.fromisoformat(str(row["extracted_at"])))
+                months.add((dt.year, dt.month))
+                entity_keys.add(
+                    (str(row["site_id"]), sid, str(row["entity_key"]))
+                )
+        cur.close()
+        report.rows_by_schema[sid] = count
+        report.rows_archived += count
+        report.entity_cards += len(entity_keys)
+        for ym in sorted(months):
+            report.detail_paths.append(
+                f"lake/records/schema_id={sid}/year={ym[0]:04d}/month={ym[1]:02d}/"
+                "part-<batch_id>.parquet"
+            )
+    report.detail_paths = sorted(report.detail_paths)
+    report.batches_written = len(report.detail_paths)
+    return report
 
 
 def _run_storage_archive_impl(
@@ -469,21 +648,31 @@ def _run_storage_archive_impl(
     now: datetime | None = None,
     older_than_days: int | None = None,
     schema_id: str | None = None,
+    batch_size: int = DEFAULT_ARCHIVE_BATCH_SIZE,
 ) -> ArchiveReport:
     """Archive hot ``records`` rows with ``extracted_at < cutoff`` into Parquet.
 
     ``cutoff = now - timedelta(days=hot_days)`` resolved per ``schema_id`` from
     ``policy.resolve(schema_id=...)`` unless ``older_than_days`` overrides it.
+    Hot rows are streamed from SQLite in ``batch_size`` chunks so memory stays
+    bounded regardless of total archive size.
     """
     pa, pq = _require_pyarrow()
     root = Path(data_dir)
     pol = policy or StoragePolicy()
     ts = _to_utc(now)
     report = ArchiveReport(dry_run=dry_run)
+    step = max(1, int(batch_size))
+    if schema_id is not None:
+        schema_id = validate_schema_id(schema_id)
 
     db_path = records_db_path(root)
     if db_path is None:
         return report
+
+    manifest = load_manifest(root)
+    if not dry_run:
+        _recover_pending_archive(root, manifest, db_path, report=report)
 
     conn = _connect_sqlite(db_path, readonly=dry_run)
     try:
@@ -493,19 +682,32 @@ def _run_storage_archive_impl(
             schema_ids = [schema_id]
         else:
             schema_ids = [
-                str(r[0])
+                validate_schema_id(str(r[0]))
                 for r in conn.execute(
                     "SELECT DISTINCT schema_id FROM records ORDER BY schema_id;"
                 ).fetchall()
             ]
 
-        selected: dict[str, tuple[datetime, str, list[dict[str, Any]]]] = {}
+        if dry_run:
+            return _archive_dry_run(
+                conn, schema_ids, pol, ts, older_than_days, step, report
+            )
+
+        # ---- Stage 1: stream hot rows in chunks, write + verify Parquet ----
+        detail_entries: dict[str, list[dict[str, Any]]] = {}
+        record_ids: list[str] = []
+        touched_entity_paths: set[str] = set()
+
         for sid in schema_ids:
             ret_pol = pol.resolve(schema_id=sid)
             days = older_than_days if older_than_days is not None else ret_pol.hot_days
             cutoff_dt = ts - timedelta(days=days)
             cutoff_iso = cutoff_dt.isoformat()
             report.cutoff_by_schema[sid] = cutoff_iso
+            promoted = sid in PROMOTED_SCHEMA_IDS
+            entries: list[dict[str, Any]] = []
+            schema_rows = 0
+
             cur = conn.cursor()
             cur.execute(
                 "SELECT record_id, site_id, task_id, artifact_id, schema_id, "
@@ -514,113 +716,120 @@ def _run_storage_archive_impl(
                 "ORDER BY extracted_at ASC, record_id ASC;",
                 (sid, cutoff_iso),
             )
-            rows: list[dict[str, Any]] = []
-            for r in cur.fetchall():
-                dt = _to_utc(datetime.fromisoformat(str(r["extracted_at"])))
-                rows.append(
-                    {
-                        "record_id": r["record_id"],
-                        "site_id": r["site_id"],
-                        "task_id": r["task_id"],
-                        "artifact_id": r["artifact_id"],
-                        "schema_id": r["schema_id"],
-                        "schema_version": r["schema_version"],
-                        "entity_key": r["entity_key"],
-                        "content_hash": r["content_hash"],
-                        "data": json.loads(r["data"]),
-                        "_dt": dt,
-                    }
+            while True:
+                raw_chunk = cur.fetchmany(step)
+                if not raw_chunk:
+                    break
+                chunk_rows: list[dict[str, Any]] = []
+                for r in raw_chunk:
+                    dt = _to_utc(datetime.fromisoformat(str(r["extracted_at"])))
+                    chunk_rows.append(
+                        {
+                            "record_id": r["record_id"],
+                            "site_id": r["site_id"],
+                            "task_id": r["task_id"],
+                            "artifact_id": r["artifact_id"],
+                            "schema_id": r["schema_id"],
+                            "schema_version": r["schema_version"],
+                            "entity_key": r["entity_key"],
+                            "content_hash": r["content_hash"],
+                            "data": json.loads(r["data"]),
+                            "_dt": dt,
+                        }
+                    )
+                schema_rows += len(chunk_rows)
+                report.rows_archived += len(chunk_rows)
+                chunk_record_ids = [str(row["record_id"]) for row in chunk_rows]
+                record_ids.extend(chunk_record_ids)
+                chunk_batch_id = _stable_batch_id(sid, chunk_record_ids)
+
+                by_month: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+                for row in chunk_rows:
+                    by_month[(row["_dt"].year, row["_dt"].month)].append(row)
+                for (year, month), part_rows in sorted(by_month.items()):
+                    target = (
+                        lake_root(root)
+                        / "records"
+                        / f"schema_id={sid}"
+                        / f"year={year:04d}"
+                        / f"month={month:02d}"
+                        / f"part-{chunk_batch_id}.parquet"
+                    )
+                    table = build_record_table(part_rows, promoted=promoted, pa=pa)
+                    digest, size = write_parquet_atomic(
+                        target, table, pq=pq, expected_rows=len(part_rows)
+                    )
+                    rel_path = target.relative_to(root).as_posix()
+                    times = [row["_dt"] for row in part_rows]
+                    entries.append(
+                        {
+                            "batch_id": chunk_batch_id,
+                            "path": rel_path,
+                            "rows": len(part_rows),
+                            "min_extracted_at": min(times).isoformat(),
+                            "max_extracted_at": max(times).isoformat(),
+                            "sha256": digest,
+                            "tier": LAKE_TIER_COLD,
+                            "granularity": GRANULARITY_DETAIL,
+                        }
+                    )
+                    report.detail_paths.append(rel_path)
+                    report.parquet_bytes_written += size
+
+                entity_paths, _ = update_entity_cards(
+                    root, chunk_rows, pa=pa, pq=pq
                 )
+                touched_entity_paths.update(entity_paths)
             cur.close()
-            report.rows_by_schema[sid] = len(rows)
-            report.rows_archived += len(rows)
-            if rows:
-                selected[sid] = (cutoff_dt, cutoff_iso, rows)
+            report.rows_by_schema[sid] = schema_rows
+            if entries:
+                detail_entries[sid] = entries
+                report.batches_written += len(entries)
     finally:
         conn.close()
 
-    if not selected:
+    if not detail_entries:
         return report
 
-    if dry_run:
-        entity_keys = {
-            (r["site_id"], sid, r["entity_key"])
-            for sid, (_, _, rows) in selected.items()
-            for r in rows
-        }
-        report.entity_cards = len(entity_keys)
-        report.detail_paths = sorted(
-            (
-                f"lake/records/schema_id={sid}/year={ym[0]:04d}/month={ym[1]:02d}/"
-                f"part-<batch_id>.parquet"
-            )
-            for sid, (_, _, rows) in selected.items()
-            for ym in {(r["_dt"].year, r["_dt"].month) for r in rows}
-        )
-        report.batches_written = len(report.detail_paths)
-        return report
+    report.entity_paths = sorted(touched_entity_paths)
+    report.entity_files_updated = len(report.entity_paths)
+    report.entity_cards = sum(
+        int(pq.read_metadata(str(root / rel)).num_rows)
+        for rel in report.entity_paths
+        if (root / rel).is_file()
+    )
 
-    # ---- Stage 1: write + verify + atomically rename all Parquet files ----
-    batch_id = ts.strftime("%Y%m%dT%H%M%SZ") + "-" + uuid.uuid4().hex[:8]
-    detail_entries: dict[str, list[dict[str, Any]]] = {}
-    all_rows: list[dict[str, Any]] = []
-
-    for sid, (_, cutoff_iso, rows) in sorted(selected.items()):
-        promoted = sid in PROMOTED_SCHEMA_IDS
-        by_month: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
-        for row in rows:
-            by_month[(row["_dt"].year, row["_dt"].month)].append(row)
-        entries: list[dict[str, Any]] = []
-        for (year, month), part_rows in sorted(by_month.items()):
-            target = (
-                lake_root(root)
-                / "records"
-                / f"schema_id={sid}"
-                / f"year={year:04d}"
-                / f"month={month:02d}"
-                / f"part-{batch_id}.parquet"
-            )
-            table = build_record_table(part_rows, promoted=promoted, pa=pa)
-            digest, size = write_parquet_atomic(
-                target, table, pq=pq, expected_rows=len(part_rows)
-            )
-            rel_path = target.relative_to(root).as_posix()
-            times = [r["_dt"] for r in part_rows]
-            entries.append(
-                {
-                    "batch_id": batch_id,
-                    "path": rel_path,
-                    "rows": len(part_rows),
-                    "min_extracted_at": min(times).isoformat(),
-                    "max_extracted_at": max(times).isoformat(),
-                    "sha256": digest,
-                    "tier": LAKE_TIER_COLD,
-                    "granularity": GRANULARITY_DETAIL,
-                }
-            )
-            report.detail_paths.append(rel_path)
-            report.parquet_bytes_written += size
-        detail_entries[sid] = entries
-        all_rows.extend(rows)
-        report.batches_written += len(entries)
-
-    entity_paths, entity_cards = update_entity_cards(root, all_rows, pa=pa, pq=pq)
-    report.entity_paths = entity_paths
-    report.entity_files_updated = len(entity_paths)
-    report.entity_cards = entity_cards
-
-    # ---- Stage 2: atomically update manifest.json batches + watermarks ----
-    manifest = load_manifest(root)
-    for sid, entries in sorted(detail_entries.items()):
-        _, cutoff_iso, _ = selected[sid]
-        advance_watermark(manifest, sid, cutoff_iso)
-        for entry in entries:
-            append_batch(manifest, sid, entry)
-    save_manifest(root, manifest, now_iso=ts.isoformat())
+    # ---- Stage 2: journal pending deletion, then atomically commit manifest ----
+    pending_path = _pending_archive_path(root)
+    pending_payload = {
+        "format_version": 1,
+        "created_at": ts.isoformat(),
+        "batches": [
+            {
+                "schema_id": sid,
+                "batch_id": entry["batch_id"],
+                "path": entry["path"],
+            }
+            for sid, entries in sorted(detail_entries.items())
+            for entry in entries
+        ],
+        "record_ids": record_ids,
+    }
+    _write_pending_archive(root, pending_payload)
+    try:
+        manifest = load_manifest(root)
+        for sid, entries in sorted(detail_entries.items()):
+            advance_watermark(manifest, sid, report.cutoff_by_schema[sid])
+            for entry in entries:
+                append_batch(manifest, sid, entry)
+        save_manifest(root, manifest, now_iso=ts.isoformat())
+    except BaseException:
+        pending_path.unlink(missing_ok=True)
+        raise
     report.manifest_updated = True
 
     # ---- Stage 3: delete ONLY exact archived record_ids from hot SQLite ----
-    record_ids = [row["record_id"] for row in all_rows]
-    report.hot_rows_deleted = _delete_hot_record_ids(db_path, record_ids)
+    report.hot_rows_deleted += _delete_hot_record_ids(db_path, record_ids)
+    pending_path.unlink(missing_ok=True)
 
     return report

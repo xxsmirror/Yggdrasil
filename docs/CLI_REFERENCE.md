@@ -231,6 +231,7 @@ Preview or delete matching tasks (dry-run by default; pass --apply).
 | `--action` | 否 | - | Only tasks with this action (e.g. fetch_entity). |
 | `--site` | 否 | - | Only tasks for this site_id. |
 | `--apply` | 否 | `False` | Actually delete matching tasks (default is dry-run preview only). |
+| `--all` | 否 | `False` | Explicitly confirm an unfiltered purge of ALL tasks (requires --apply). |
 
 ### `ygg ui`
 
