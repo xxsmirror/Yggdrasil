@@ -18,6 +18,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.contracts.record import Record
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import load_and_assemble
 from yggdrasil.runtime.workers._dispatch import (
@@ -110,12 +111,20 @@ class GraphWorker:
                 parser=plugin["parser"],
                 connector=plugin["connector"],
             )
+        def _record_writer(rec: Record) -> None:
+            self._record_store.save(
+                rec,
+                pool=manifest.pool,
+                archetype=manifest.archetype_for(rec.schema_id),
+            )
+
         persist_plugin_result(
             result,
             task=execution_task,
             task_store=self._task_store,
             record_store=self._record_store,
             event_store=self._event_store,
+            record_writer=_record_writer,
             now=now,
         )
         self._task_store.mark_succeeded(task.task_id, self._lease_owner, now=now)

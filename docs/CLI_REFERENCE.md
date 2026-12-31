@@ -18,6 +18,7 @@ Yggdrasil — local-first modular web data acquisition infrastructure.
 | [`site`](#ygg-site) | Inspect and scaffold site plugins. |
 | [`status`](#ygg-status) | Show task status stats, total records, and the last 5 events. |
 | [`storage`](#ygg-storage) | Storage stats and lifecycle GC. |
+| [`tasks`](#ygg-tasks) | Controlled task queue maintenance. |
 | [`ui`](#ygg-ui) | Start the local web console with built-in scheduled collection (needs [ui]). |
 
 **选项（Options）**
@@ -208,6 +209,28 @@ Roll up cold lake detail into monthly / daily summary Parquet tables.
 #### `ygg storage stats`
 
 Print disk usage, SQLite table rows, and record distributions per layer.
+
+### `ygg tasks`
+
+Controlled task queue maintenance.
+
+| 子命令 | 说明 |
+| --- | --- |
+| [`purge`](#ygg-tasks-purge) | Preview or delete matching tasks (dry-run by default; pass --apply). |
+
+#### `ygg tasks purge`
+
+Preview or delete matching tasks (dry-run by default; pass --apply).
+
+**选项（Options）**
+
+| 选项 | 必填 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `--status` | 否 | - | Only tasks with this status (e.g. pending). |
+| `--worker` | 否 | - | Only tasks for this worker_type (e.g. graph). |
+| `--action` | 否 | - | Only tasks with this action (e.g. fetch_entity). |
+| `--site` | 否 | - | Only tasks for this site_id. |
+| `--apply` | 否 | `False` | Actually delete matching tasks (default is dry-run preview only). |
 
 ### `ygg ui`
 

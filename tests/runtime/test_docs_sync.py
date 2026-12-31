@@ -127,6 +127,8 @@ def test_cli_docs_sync_and_check_flow(tmp_path: Path) -> None:
     assert AUTOGEN_NOTICE in sites_text
     assert "`demo_site`" in sites_text and "`direct`" in sites_text
     assert "| 12 |" in sites_text and "`poll`（watch）" in sites_text and "3600s" in sites_text
+    demo_row = next(line for line in sites_text.splitlines() if line.startswith("| `demo_site` |"))
+    assert "| `default` | `snapshot` |" in demo_row
     for policy_name in ("daily_lossless", "high_freq_decay", "text_archive"):
         assert policy_name in sites_text
 
@@ -217,6 +219,7 @@ def test_render_sites_catalog_reads_policy_object(tmp_path: Path) -> None:
     assert "succeeded_task_ttl_days = 3" in text
     # Site without schedules shows '-' placeholders in action/period cells.
     row = next(line for line in text.splitlines() if line.startswith("| `site_a` |"))
+    assert "| `default` | `snapshot` |" in row
     assert row.endswith("| - | - |")
 
 

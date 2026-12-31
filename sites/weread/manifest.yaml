@@ -3,6 +3,9 @@ name: WeRead
 version: "1.0"
 mode: full
 proxy_mode: direct
+pool: daily_ranks
+archetype: snapshot
+fetch_details: false
 workers: [watch]
 capabilities: [http, rate_limit, retry, artifact_writer]
 external_bins: []

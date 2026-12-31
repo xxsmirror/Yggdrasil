@@ -1,9 +1,34 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 11C 接入 `psyche.co` 与 `core-econ.org` + 沉淀固定新站接入模板** — **DONE（离线验证全绿：409 passed；等待用户本机实弹验收，未执行 Git 提交）**。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Slice 11B 已提交 `151a13d`；当前未提交工作树为 Slice 11B 实弹验收修复 + Slice 11C。
+- Active Stage: **Slice 12A 核心架构止血与元模型升级（关闭榜单隐式详情派生 + `ygg tasks purge` + 5 种 `archetype` 与单库逻辑分池 `pool`）** — **DONE（离线验证全绿：420 passed；等待用户本机清理积压与实弹验收，未执行 Git 提交）**。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Slice 11B 已提交 `151a13d`；当前未提交工作树含 Slice 11B 实弹验收修复 + Slice 11C + Slice 12A。
 - Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`（如 `.tmp_pytest`）。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
+
+## Slice 12A Completion Record（核心架构止血与元模型升级：关闭榜单隐式详情派生 + 队列清理 CLI + 5 原形/单库分池）
+- **1. 切断 7 个榜单站僵尸 `fetch_entity` 派生（止血）**
+  - `contracts/plugin.py` 的 `SiteManifest` 新增 `fetch_details: bool = False`；`runtime/workers/watch/watch.py` 新增 `_fetch_details_enabled(manifest, task)`（任务 `params.fetch_details` 优先，否则取 manifest，默认 False）。`_save_with_diff` 仅在 `derive_graph=True`（即显式开启）时派生 graph `fetch_entity` 任务，默认只落 `ranking.item` 与 `diff_detected` 事件。
+  - 7 个日更榜单 manifest（`bangumi_rank`/`bilibili`/`douban_rank`/`github_trending`/`hackernews_ranks`/`steam`/`weread`）均显式声明 `fetch_details: false`、`pool: daily_ranks`、`archetype: snapshot`；`target_paginated_api` 显式 `fetch_details: true` 保留靶场 watch→graph 行为。
+- **2. 受控任务队列清理 CLI（清 1,465 条历史积压）**
+  - `storage/task_store.py` 新增 `TaskPurgeGroup`、`count_purge_groups(...)`（按 `(site_id, worker_type, action, status)` 分组统计）与 `delete_tasks(...)`（`BEGIN IMMEDIATE` 原子删除并返回实际删除数）。
+  - `runtime/cli.py` 新增 `ygg tasks purge [--status] [--worker] [--action] [--site] [--apply]`：**默认 dry-run** 只打印分组统计与 total matched，绝不删数据；必须显式 `--apply` 才删除并输出 `deleted N task(s)`。
+- **3. 5 种 `archetype` 与单库逻辑分池 `pool`**
+  - 新增 `contracts/archetype.py`：标准原形 `snapshot`/`document`/`event`/`entity`/`asset`，默认 pool `"default"`；提供 `resolve_archetype`/`resolve_pool`（schema 契约推导 + `target_*` → `test_targets` 规则，兼容未声明旧插件）。
+  - `contracts/record.py` 的 `Record` 新增可选 `pool`/`archetype` 字段；`SiteManifest` 新增 `pool: str = "default"`、`archetype`（5 值校验）与 `archetype_for(schema_id)`。
+  - 长文四站（`learning_scientists`/`barbell_medicine`/`psyche`/`core_econ`）声明 `pool: corpus`、`archetype: document`；4 个 `target_*` 靶场声明 `pool: test_targets`、`archetype: snapshot`；`_template` 声明默认值。
+  - `storage/record_store.py`：`records` 表新增 `pool`/`archetype` 列与联合索引 `idx_records_site_pool_archetype`、`idx_records_pool_archetype`；打开旧库时在**建索引之前**幂等 `ALTER TABLE` 补列并按 `(site_id, schema_id)` 回填默认值（`ranking.item`→`daily_ranks/snapshot`、`article.item`→`corpus/document`、`target_*`→`test_targets`），重复打开不覆盖显式值、不丢任何历史行；`save()` 支持显式 `pool`/`archetype` 参数或自动按 schema/site 推导落值。Watch/Graph/Media 三个 worker 写入时自动从 manifest 落入对应值。
+- **4. 契约文档与自动文档**
+  - `docs/PLUGIN_API.md` 新增第 10 节：5 种 `archetype` 定义、`asset` 存储规范（PDF/EPUB/ZIP/脚本/外部 `.db` 原件不改写、不二次压缩、按 SHA-256 存入 `media/` CAS 去重，`records.db` 仅存 `title`/`url`/`mime_type`/`file_size`/`sha256`/`local_path` 与可选提取文本）、单库逻辑分池规范、`fetch_details` 开关与 `tasks purge` 用法；第 1/3 节同步 manifest 新字段与命令。
+  - `runtime/docs_sync.py` 的 `SITES_CATALOG.md` 表格新增 `pool` 与 `archetype` 列；已运行 `ygg docs sync` 并确认 `ygg docs sync --check` 两份 `[ok]`。
+- **5. 测试与验证**
+  - 新增 `tests/contracts/test_archetype.py`（5 项：5 原形/默认值/显式声明/非法拒绝/解析回退）、`tests/storage/test_record_store_metadata.py`（3 项：写入落值、旧库无列幂等迁移与数据完整保留、重开不覆盖显式值）、`tests/runtime/test_tasks_purge.py`（2 项：dry-run 不删、apply 精准过滤）、`tests/runtime/test_fetch_details.py`（2 项：7 榜单 manifest 声明 + 7 站行为默认 0 派生/`fetch_details=True` 恢复派生并校验落库 pool/archetype）。
+  - 更新既有测试：`sites/{weread,bilibili,steam,douban_rank}` 榜单 diff 断言改为默认 0 派生并新增显式 `fetch_details=True` 轮次；`tests/test_testing_toolkit.py` 与 `tests/storage/test_entity_latest.py` 的临时 watch manifest 补 `fetch_details: true` 保持原派生断言；`tests/runtime/test_docs_sync.py` 增加目录 `pool`/`archetype` 列断言。
+  - `ruff check src sites tests` → **All checks passed!**；`ygg docs sync` 已更新 `CLI_REFERENCE.md`/`SITES_CATALOG.md` 且 `--check` 全 `[ok]`；全量 `pytest -q`（Conda `Yggdrasil`、工作区 `.tmp_pytest` TEMP/`--basetemp`）→ **420 passed, 1 warning in 134.43s**（Slice 11C 基线 409，净增 11 项；唯一 warning 仍为 Starlette TestClient httpx 上游弃用提示；含 AST 架构审计与 `ygg-export` 黑盒冒烟）。
+  - 红线遵守：零触碰 `.ygg_corpus/` 与 `scripts/run_corpus.ps1`；零改动 `src/yggdrasil/ui/`；未提交 Git。
+- **6. 用户本机清理积压与验收建议**
+  1. 先只读预览：`ygg tasks purge --status pending --worker graph --action fetch_entity`（默认 dry-run，仅打印分组统计，不删数据）。
+  2. 确认分组与数量无误后执行：`ygg tasks purge --status pending --worker graph --action fetch_entity --apply`（输出实际删除数量；可按 `--site <site_id>` 分批清理）。
+  3. 打开既有 `.ygg_data/records.db` 跑一次 `ygg storage stats` 或 `ygg status`，确认旧榜单数据完整且 `records` 表已平滑出现 `pool`/`archetype`；验收满意后再明确授权 Git 提交。
 
 ## Slice 11C Completion Record（长文最后两站：`psyche` 与 `core_econ` + 固定新站接入模板）
 - **1. 实弹探路结论（Conda `Yggdrasil` + 代理 `http://127.0.0.1:7897`）**

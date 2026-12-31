@@ -6,6 +6,12 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from yggdrasil.contracts.archetype import (
+    DEFAULT_POOL,
+    Archetype,
+    is_valid_archetype,
+    resolve_archetype,
+)
 from yggdrasil.contracts.artifact import Artifact
 from yggdrasil.contracts.record import Record
 
@@ -66,6 +72,9 @@ class SiteManifest(BaseModel):
     export: ExportConfig
     schedules: list[ScheduleSpec] = Field(default_factory=list)
     proxy_mode: Literal["inherit", "direct"] = "inherit"
+    pool: str = Field(default=DEFAULT_POOL, min_length=1)
+    archetype: Archetype | None = None
+    fetch_details: bool = False
 
     @field_validator("capabilities")
     @classmethod
@@ -73,6 +82,17 @@ class SiteManifest(BaseModel):
         if len(set(v)) != len(v):
             raise ValueError("capabilities must be unique")
         return v
+
+    @field_validator("archetype")
+    @classmethod
+    def _valid_archetype(cls, v: str | None) -> str | None:
+        if v is not None and not is_valid_archetype(v):
+            raise ValueError(f"unknown archetype {v!r}")
+        return v
+
+    def archetype_for(self, schema_id: str | None = None) -> str:
+        """Effective archetype: manifest declaration, else schema default."""
+        return resolve_archetype(schema_id=schema_id, declared=self.archetype)
 
 
 class TaskSpec(BaseModel):

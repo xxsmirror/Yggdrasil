@@ -5,24 +5,24 @@
 
 ## 站点清单（共 16 个 `manifest.yaml`）
 
-| site_id | mode | proxy_mode | workers | requests_per_minute | 定时 actions | 周期 |
-| --- | --- | --- | --- | --- | --- | --- |
-| `_template` | `lite` | `inherit` | watch | 30 | - | - |
-| `bangumi_rank` | `lite` | `inherit` | watch | 10 | `poll`（watch） | 86400s（1 天） |
-| `barbell_medicine` | `full` | `inherit` | graph | 12 | - | - |
-| `bilibili` | `full` | `direct` | watch | 10 | `poll_popular`（watch）<br>`poll_ranking`（watch） | 86400s（1 天）<br>86400s（1 天） |
-| `core_econ` | `full` | `inherit` | graph | 12 | - | - |
-| `douban_rank` | `full` | `direct` | watch | 6 | `poll_book`（watch）<br>`poll_movie`（watch） | 86400s（1 天）<br>86400s（1 天） |
-| `github_trending` | `lite` | `inherit` | watch | 30 | `poll`（watch） | 21600s（6 小时） |
-| `hackernews_ranks` | `full` | `inherit` | watch | 30 | `poll_top`（watch）<br>`poll_best`（watch） | 1800s（30 分钟）<br>7200s（2 小时） |
-| `learning_scientists` | `full` | `inherit` | graph | 12 | - | - |
-| `psyche` | `full` | `inherit` | graph | 12 | - | - |
-| `steam` | `full` | `inherit` | watch | 20 | `poll_top_sellers`（watch）<br>`poll_specials`（watch） | 86400s（1 天）<br>86400s（1 天） |
-| `target_dynamic_browser` | `full` | `inherit` | graph | 30 | - | - |
-| `target_media_pipeline` | `full` | `inherit` | graph, media | 1000 | - | - |
-| `target_paginated_api` | `full` | `inherit` | watch | 1000 | - | - |
-| `target_static_html` | `lite` | `inherit` | graph | 1000 | - | - |
-| `weread` | `full` | `direct` | watch | 12 | `poll_rising`（watch）<br>`poll_all`（watch） | 86400s（1 天）<br>86400s（1 天） |
+| site_id | mode | proxy_mode | pool | archetype | workers | requests_per_minute | 定时 actions | 周期 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| `_template` | `lite` | `inherit` | `default` | `snapshot` | watch | 30 | - | - |
+| `bangumi_rank` | `lite` | `inherit` | `daily_ranks` | `snapshot` | watch | 10 | `poll`（watch） | 86400s（1 天） |
+| `barbell_medicine` | `full` | `inherit` | `corpus` | `document` | graph | 12 | - | - |
+| `bilibili` | `full` | `direct` | `daily_ranks` | `snapshot` | watch | 10 | `poll_popular`（watch）<br>`poll_ranking`（watch） | 86400s（1 天）<br>86400s（1 天） |
+| `core_econ` | `full` | `inherit` | `corpus` | `document` | graph | 12 | - | - |
+| `douban_rank` | `full` | `direct` | `daily_ranks` | `snapshot` | watch | 6 | `poll_book`（watch）<br>`poll_movie`（watch） | 86400s（1 天）<br>86400s（1 天） |
+| `github_trending` | `lite` | `inherit` | `daily_ranks` | `snapshot` | watch | 30 | `poll`（watch） | 21600s（6 小时） |
+| `hackernews_ranks` | `full` | `inherit` | `daily_ranks` | `snapshot` | watch | 30 | `poll_top`（watch）<br>`poll_best`（watch） | 1800s（30 分钟）<br>7200s（2 小时） |
+| `learning_scientists` | `full` | `inherit` | `corpus` | `document` | graph | 12 | - | - |
+| `psyche` | `full` | `inherit` | `corpus` | `document` | graph | 12 | - | - |
+| `steam` | `full` | `inherit` | `daily_ranks` | `snapshot` | watch | 20 | `poll_top_sellers`（watch）<br>`poll_specials`（watch） | 86400s（1 天）<br>86400s（1 天） |
+| `target_dynamic_browser` | `full` | `inherit` | `test_targets` | `snapshot` | graph | 30 | - | - |
+| `target_media_pipeline` | `full` | `inherit` | `test_targets` | `snapshot` | graph, media | 1000 | - | - |
+| `target_paginated_api` | `full` | `inherit` | `test_targets` | `snapshot` | watch | 1000 | - | - |
+| `target_static_html` | `lite` | `inherit` | `test_targets` | `snapshot` | graph | 1000 | - | - |
+| `weread` | `full` | `direct` | `daily_ranks` | `snapshot` | watch | 12 | `poll_rising`（watch）<br>`poll_all`（watch） | 86400s（1 天）<br>86400s（1 天） |
 
 ## 三档存储生命周期策略（`StoragePolicy` 内置策略）
 

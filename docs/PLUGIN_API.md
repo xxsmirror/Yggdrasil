@@ -11,6 +11,7 @@ ygg site list
 ygg site test <site_id> [action] [--action ACTION] [--save-debug]
 ygg schedule run --once
 ygg run --worker <watch|graph|media> [-c 4] [--once | --max-tasks 50]
+ygg tasks purge [--status pending] [--worker graph] [--action fetch_entity] [--site <site_id>] [--apply]
 ygg status
 ygg-export <site_id> --out ./deliver/<site> --sink csv|excel|markdown|jsonl --worker <watch|graph|media> [--overwrite] [--plan-only]
 ```
@@ -61,6 +62,9 @@ name: Douban                 # 必填
 version: "1.0"               # 必填
 mode: full                   # 必填，lite | full
 proxy_mode: direct           # 可选，inherit（默认）| direct（见下）
+pool: daily_ranks            # 可选，单库逻辑分池，默认 "default"（见第 10 节）
+archetype: snapshot          # 可选，5 种数据原形之一；缺省按 schema 契约推导
+fetch_details: false         # 可选，watch 差分后是否派生 graph fetch_entity，默认 false
 workers: [watch]             # 必填，非空数组（watch | graph | media）
 capabilities: [http, artifact_writer]  # 声明用到的能力；未声明访问抛 CapabilityNotDeclaredError
 external_bins: []            # 外部二进制声明（如 yt-dlp，站点代码不直接 subprocess）
@@ -233,3 +237,40 @@ def test_watch_diff_and_artifacts(tmp_path: Path):
 1. **`manifest.yaml` 的 `schedules` 必须留空（`[]`）**，避免被 `.ygg_data/` 的日常榜单定时任务（`ygg schedule run`）误触发；长文语料统一由 `scripts/run_corpus.ps1` 显式入队，其 `YGG_DATA_DIR` 固定指向独立库 `.ygg_corpus/`，与 `.ygg_data/` 物理隔离。
 2. **抓取任务支持 `payload.limit` 与断点续传**：站点 action 读取 `task.params.get("limit")`（默认 5）表示单次最多发现并派生 `limit` 篇**尚未入库**的新文章（先抓 3～5 篇验货，再放开全量增量跑）；`GraphWorker` 执行 full-mode `crawl` 前会把当前站点 `entity_latest` 已锚定的 `entity_key` 列表注入内存态 `task.params["existing_entity_keys"]`（不落库），`crawl` 据此跳过旧文章。当前页已凑满 `limit` 篇新文章后必须立即停止，不得继续派生下一页 `crawl`；仅当本页因跳过旧文章导致新派生数 `< remaining_limit` 时，才把剩余配额 `remaining_limit = limit - newly_enqueued` 传给下一页 `crawl`（`remaining_limit <= 0` 立即终止）。文章 `entity_key` 使用稳定规范化 URL / 文章 id，派生文章抓取任务时使用稳定 `idempotency_key` 并依赖 `dedupe_succeeded=True` 跳过已成功文章，同时以 `entity_latest` 锚点识别既有实体，实现重复运行的断点续传与不重复入库。
 3. **CLI 透传与站点过滤**：`ygg enqueue ... --payload-json '{"limit": 5}'`（别名 `--params-json`）可把任意 JSON object 写入 `task.params`；`ygg run --worker graph --site <site_id>` 仅认领该站点的任务，`scripts/run_corpus.ps1` 同时透传 `payload.limit`、按 `--site` 过滤并用充足的 `--max-tasks` 排空当前站点 `crawl + fetch_article` 链。
+
+## 10. 数据原形（`archetype`）与单库逻辑分池（`pool`）
+
+### 10.1 五种标准数据原形（`archetype`）
+
+`Record.archetype` 与 `manifest.yaml` 的 `archetype` 只能取以下 5 个值之一（核心模型 `yggdrasil.contracts.archetype` 校验）：
+
+| archetype | 含义 | 典型 schema / 场景 |
+| --- | --- | --- |
+| `snapshot` | 周期性快照 / 榜单 / 指标采样（同实体随版本演进） | `ranking.item`、`ranking.intraday`、`metric.tick` |
+| `document` | 长文 / 教材 / 评论等以文本为主体的文档 | `article.item`、`comment.item` |
+| `event` | 离散事件 / 时间点记录（公告、审计、日程） | 事件流类站点 |
+| `entity` | 实体名片 / 关系图节点与边（实体知识库） | 实体图谱、作者/作品档案 |
+| `asset` | 二进制原件资产（PDF / EPUB / ZIP / 脚本 / 外部 `.db` 等） | `media.file` 及附件下载 |
+
+`manifest.yaml` 未声明 `archetype` 时，核心按通用 schema 契约推导（`ranking.*`/`metric.tick` → `snapshot`，`article.item`/`comment.item` → `document`，`media.file` → `asset`），其余回退 `snapshot`，因此旧插件无需改动即可兼容。
+
+**`asset` 存储规范（硬约束）**：
+- 二进制原件（PDF / EPUB / ZIP / 脚本 / 外部 `.db` 等）**不改写、不二次压缩**，禁止对已压缩/二进制格式再套 Zstd 或做文本转码。
+- 原件按 **SHA-256 内容寻址**存入 `media/`（CAS 去重：相同 SHA-256 只保留一份物理文件）。
+- `records.db` 中只存**轻量档案卡**，标准字段：`title`、`url`、`mime_type`、`file_size`、`sha256`、`local_path`（相对 POSIX 路径），以及可选的提取文本字段（如 `extracted_text`）；绝不把二进制字节塞进 `data`。
+
+### 10.2 单库逻辑分池（`pool`）
+
+所有结构化记录仍落在同一个 SQLite 库 `records.db` 的 `records` 表，但通过 `pool` 列做**逻辑分池**（不拆物理库、不破坏既有查询与归档）：
+
+- `manifest.yaml` 的 `pool` 默认 `"default"`；常用约定池：`daily_ranks`（日更榜单快照）、`corpus`（长文语料）、`test_targets`（测试靶场）、`default`（其他）。
+- `records` 表包含 `pool` 与 `archetype` 两列及联合查询索引 `(site_id, pool, archetype, extracted_at)`、`(pool, archetype, extracted_at)`；写入记录时 worker 自动从 manifest 落入对应值。
+- 对既有旧库（无 `pool`/`archetype` 列）打开时自动执行幂等 `ALTER TABLE` 补列并按 `(site_id, schema_id)` 回填默认值（如 `ranking.item` → `daily_ranks/snapshot`，`article.item` → `corpus/document`，`target_*` → `test_targets`），**绝不删除或覆盖任何历史榜单数据**；重复打开保持幂等。
+
+### 10.3 榜单巡检 `fetch_details` 开关
+
+watch 类榜单插件默认 `fetch_details: false`：巡检只落 `ranking.item`（`snapshot`）记录与 `diff_detected` 事件，**严禁**再向 `graph` 队列派生 `fetch_entity` 任务。需要详情回填时，在 `manifest.yaml` 设 `fetch_details: true`，或在单个任务 `params` 中显式传 `{"fetch_details": true}`（任务 params 优先）即可恢复原有派生行为。
+
+### 10.4 受控任务队列清理
+
+`ygg tasks purge` 默认 `--dry-run`（仅按 `(site_id, worker_type, action, status)` 分组打印待清理条数，绝不删数据）；必须显式追加 `--apply` 才真正删除并输出实际删除数量。支持 `--status`、`--worker`、`--action`、`--site` 组合过滤。

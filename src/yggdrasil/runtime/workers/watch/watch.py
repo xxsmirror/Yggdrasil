@@ -23,7 +23,7 @@ from typing import Any
 
 from yggdrasil.contracts.artifact import Artifact
 from yggdrasil.contracts.event import Event
-from yggdrasil.contracts.plugin import TaskSpec
+from yggdrasil.contracts.plugin import SiteManifest, TaskSpec
 from yggdrasil.contracts.record import Record
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import load_and_assemble
@@ -40,6 +40,24 @@ from yggdrasil.runtime.workers._dispatch import (
 from yggdrasil.storage.artifact_store import ArtifactStore
 from yggdrasil.storage.record_store import EventStore, RecordStore
 from yggdrasil.storage.task_store import TaskStore
+
+
+def _coerce_bool(value: Any, default: bool = False) -> bool:
+    """Interpret bool/string/number task params deterministically."""
+    if value is None:
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _fetch_details_enabled(manifest: SiteManifest, task: Task) -> bool:
+    """Resolve the explicit ``fetch_details`` switch (task params win)."""
+    if "fetch_details" in task.params:
+        return _coerce_bool(task.params.get("fetch_details"), default=False)
+    return bool(manifest.fetch_details)
 
 
 class WatchWorker:
@@ -80,17 +98,28 @@ class WatchWorker:
         *,
         parent_task: Task,
         now: datetime,
+        manifest: SiteManifest | None = None,
+        derive_graph: bool = True,
     ) -> None:
         """Persist ``record`` only on first sight or content change.
 
         First occurrence -> record + ``diff_detected`` event, no derived task.
         Real change (existed with a different hash) -> record + event + a
-        derived ``graph`` task for the entity (cross-workshop dispatch).
+        derived ``graph`` task for the entity (cross-workshop dispatch) only
+        when ``derive_graph`` is enabled (the explicit ``fetch_details``
+        switch; default off for daily ranking boards).
         No change -> silent skip.
 
         Diff lookup prefers the permanent ``entity_latest`` anchor so pruning
         archived rows from ``records`` never causes false first-sight diffs.
         """
+        if manifest is not None:
+            record = record.model_copy(
+                update={
+                    "pool": manifest.pool,
+                    "archetype": manifest.archetype_for(record.schema_id),
+                }
+            )
         anchor = self._record_store.latest_anchor(
             record.site_id, record.entity_key, schema_id=record.schema_id
         )
@@ -126,10 +155,10 @@ class WatchWorker:
                 created_at=record.extracted_at,
             )
         )
-        # Derive a graph task only on a *real change* (not first sight), so the
-        # graph workshop re-fetches the changed entity. Dispatch is via the
+        # Derive a graph task only on a *real change* (not first sight) and only
+        # when ``fetch_details`` is explicitly enabled. Dispatch is via the
         # TaskStore ledger — watch never imports the graph worker.
-        if seen_before:
+        if seen_before and derive_graph:
             target_url = record.data.get("url") if isinstance(record.data, dict) else None
             spec = TaskSpec(
                 site_id=record.site_id,
@@ -234,8 +263,16 @@ class WatchWorker:
                 connector=plugin["connector"],
             )
 
+        fetch_details = _fetch_details_enabled(manifest, task)
+
         def _record_writer(rec: Record) -> None:
-            self._save_with_diff(rec, parent_task=task, now=now)
+            self._save_with_diff(
+                rec,
+                parent_task=task,
+                now=now,
+                manifest=manifest,
+                derive_graph=fetch_details,
+            )
 
         persist_plugin_result(
             result,

@@ -58,6 +58,7 @@ def _site_files(root: Path, site_id: str = "demo_testkit") -> Path:
         "version": "1.0",
         "mode": "full",
         "proxy_mode": "direct",
+        "fetch_details": True,
         "workers": ["watch"],
         "capabilities": ["http", "artifact_writer"],
         "external_bins": [],

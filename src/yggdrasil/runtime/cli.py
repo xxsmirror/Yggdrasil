@@ -45,6 +45,8 @@ schedule_app = typer.Typer(help="Periodic task dispatch.", no_args_is_help=True)
 app.add_typer(schedule_app, name="schedule")
 storage_app = typer.Typer(help="Storage stats and lifecycle GC.", no_args_is_help=True)
 app.add_typer(storage_app, name="storage")
+tasks_app = typer.Typer(help="Controlled task queue maintenance.", no_args_is_help=True)
+app.add_typer(tasks_app, name="tasks")
 docs_app = typer.Typer(help="Auto-generated documentation from code facts.", no_args_is_help=True)
 app.add_typer(docs_app, name="docs")
 
@@ -459,6 +461,50 @@ def status() -> None:
         task_store.close()
         record_store.close()
         event_store.close()
+
+
+@tasks_app.command("purge")
+def tasks_purge(
+    status: str | None = typer.Option(
+        None, "--status", help="Only tasks with this status (e.g. pending)."
+    ),
+    worker: str | None = typer.Option(
+        None, "--worker", help="Only tasks for this worker_type (e.g. graph)."
+    ),
+    action: str | None = typer.Option(
+        None, "--action", help="Only tasks with this action (e.g. fetch_entity)."
+    ),
+    site: str | None = typer.Option(
+        None, "--site", help="Only tasks for this site_id."
+    ),
+    apply: bool = typer.Option(
+        False,
+        "--apply",
+        help="Actually delete matching tasks (default is dry-run preview only).",
+    ),
+) -> None:
+    """Preview or delete matching tasks (dry-run by default; pass --apply)."""
+    store = _task_store()
+    try:
+        groups = store.count_purge_groups(
+            status=status, worker_type=worker, action=action, site_id=site
+        )
+        total = sum(group.count for group in groups)
+        if not apply:
+            typer.echo("tasks purge dry-run (nothing deleted; pass --apply to delete):")
+            for group in groups:
+                typer.echo(
+                    f"  site_id={group.site_id} worker={group.worker_type} "
+                    f"action={group.action} status={group.status} count={group.count}"
+                )
+            typer.echo(f"total matched: {total}")
+            return
+        deleted = store.delete_tasks(
+            status=status, worker_type=worker, action=action, site_id=site
+        )
+        typer.echo(f"tasks purge applied: deleted {deleted} task(s)")
+    finally:
+        store.close()
 
 
 @schedule_app.command("run")

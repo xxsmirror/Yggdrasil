@@ -290,8 +290,19 @@ def test_run_watch_once_diff_artifacts_and_impersonate(tmp_path: Path):
 
     fake.add(POPULAR_URL, payload_v2, content_type="application/json")
     r3 = run_watch_once(SITE_ID, tmp_path=tmp_path, sites_dir=SITES_ROOT, transport=fake)
-    assert r3.succeeded and r3.diff_count == 1 and len(r3.graph_tasks) == 1
+    assert r3.succeeded and r3.diff_count == 1 and r3.graph_tasks == []
     assert r3.records[0].entity_key == "bili:bv:BVWatch1"
+
+    payload_v3 = {"code": 0, "data": {"list": [_video_item("BVWatch1", view=99), _video_item("BVWatch2", view=80)]}}
+    fake.add(POPULAR_URL, payload_v3, content_type="application/json")
+    r4 = run_watch_once(
+        SITE_ID,
+        tmp_path=tmp_path,
+        sites_dir=SITES_ROOT,
+        params={"board": "popular", "fetch_details": True},
+        transport=fake,
+    )
+    assert r4.succeeded and r4.diff_count == 1 and len(r4.graph_tasks) == 1
 
 
 def test_site_modules_pass_ast_audit():

@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -61,6 +62,17 @@ def _parse_dt(value: str | None) -> datetime | None:
 
 def _now_or(now: datetime | None) -> datetime:
     return _to_utc(now) if now is not None else datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class TaskPurgeGroup:
+    """One grouped bucket reported by task purge previews."""
+
+    site_id: str
+    worker_type: str
+    action: str
+    status: str
+    count: int
 
 
 class TaskStore:
@@ -510,6 +522,95 @@ class TaskStore:
         try:
             cur.execute("SELECT COUNT(*) AS c FROM tasks;")
             return int(cur.fetchone()["c"])
+        finally:
+            cur.close()
+
+    # -- controlled purge ----------------------------------------------------
+
+    @staticmethod
+    def _purge_filter(
+        *,
+        status: str | None = None,
+        worker_type: str | None = None,
+        action: str | None = None,
+        site_id: str | None = None,
+    ) -> tuple[str, list[Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if worker_type is not None:
+            clauses.append("worker_type = ?")
+            params.append(worker_type)
+        if action is not None:
+            clauses.append("action = ?")
+            params.append(action)
+        if site_id is not None:
+            clauses.append("site_id = ?")
+            params.append(site_id)
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        return where, params
+
+    def count_purge_groups(
+        self,
+        *,
+        status: str | None = None,
+        worker_type: str | None = None,
+        action: str | None = None,
+        site_id: str | None = None,
+    ) -> list[TaskPurgeGroup]:
+        """Group matching tasks by ``(site_id, worker_type, action, status)``."""
+        where, params = self._purge_filter(
+            status=status, worker_type=worker_type, action=action, site_id=site_id
+        )
+        query = (
+            "SELECT site_id, worker_type, action, status, COUNT(*) AS count "
+            f"FROM tasks{where} "
+            "GROUP BY site_id, worker_type, action, status "
+            "ORDER BY count DESC, site_id ASC, worker_type ASC, action ASC, status ASC;"
+        )
+        cur = self._conn.cursor()
+        try:
+            cur.execute(query, params)
+            return [
+                TaskPurgeGroup(
+                    site_id=row["site_id"],
+                    worker_type=row["worker_type"],
+                    action=row["action"],
+                    status=row["status"],
+                    count=int(row["count"]),
+                )
+                for row in cur.fetchall()
+            ]
+        finally:
+            cur.close()
+
+    def delete_tasks(
+        self,
+        *,
+        status: str | None = None,
+        worker_type: str | None = None,
+        action: str | None = None,
+        site_id: str | None = None,
+    ) -> int:
+        """Delete matching tasks atomically and return the actual deleted count."""
+        where, params = self._purge_filter(
+            status=status, worker_type=worker_type, action=action, site_id=site_id
+        )
+        cur = self._conn.cursor()
+        try:
+            cur.execute("BEGIN IMMEDIATE;")
+            cur.execute(f"DELETE FROM tasks{where};", params)
+            deleted = max(0, int(cur.rowcount))
+            cur.execute("COMMIT;")
+            return deleted
+        except Exception:
+            try:
+                cur.execute("ROLLBACK;")
+            except sqlite3.Error:
+                pass
+            raise
         finally:
             cur.close()
 

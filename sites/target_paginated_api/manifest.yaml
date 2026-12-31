@@ -2,6 +2,9 @@ site_id: target_paginated_api
 name: Paginated JSON Ranking API
 version: "1.0"
 mode: full
+pool: test_targets
+archetype: snapshot
+fetch_details: true
 workers:
   - watch
 capabilities:

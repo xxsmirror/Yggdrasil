@@ -328,8 +328,18 @@ class _Env:
         self.event_store.close()
 
 
-def _enqueue(env: _Env, idx: int, action: str, url: str, board: str) -> datetime:
+def _enqueue(
+    env: _Env,
+    idx: int,
+    action: str,
+    url: str,
+    board: str,
+    extra_params: dict | None = None,
+) -> datetime:
     now = NOW + timedelta(hours=idx)
+    params = {"board": board}
+    if extra_params:
+        params.update(extra_params)
     env.task_store.enqueue(
         Task(
             task_id=f"watch-{board}-{idx}",
@@ -337,7 +347,7 @@ def _enqueue(env: _Env, idx: int, action: str, url: str, board: str) -> datetime
             worker_type="watch",
             action=action,
             target_url=url,
-            params={"board": board},
+            params=params,
             idempotency_key=f"watch:{board}:{idx}",
             priority=10,
             next_run_at=now,
@@ -375,11 +385,20 @@ def test_watch_worker_book_diff_rounds(tmp_path: Path) -> None:
         assert diffs() == 5
         latest = env.record_store.latest("douban_rank", "douban:book:34900002")
         assert latest is not None and latest.data["metric_value"] == 8.9
+        assert env.task_store.list_tasks(worker_type="graph") == []
+        assert all(c["impersonate"] == "chrome" for c in fake.calls)
+        assert len(fake.calls) == 3
+
+        fake.queue(BOOK_URL, _book_html("9.1"))
+        now = _enqueue(
+            env, 4, "poll_book", BOOK_URL, "book_chart",
+            extra_params={"fetch_details": True},
+        )
+        env.worker.run_until_empty(now=now)
+        assert diffs() == 6
         graph_tasks = env.task_store.list_tasks(worker_type="graph")
         assert len(graph_tasks) == 1
         assert graph_tasks[0].params["entity_key"] == "douban:book:34900002"
-        assert all(c["impersonate"] == "chrome" for c in fake.calls)
-        assert len(fake.calls) == 3
     finally:
         env.close(client)
 

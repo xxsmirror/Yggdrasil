@@ -168,6 +168,7 @@ def test_watch_diff_survives_records_archival_without_false_new(tmp_path: Path) 
                 "name": "Anchor Demo",
                 "version": "1.0",
                 "mode": "full",
+                "fetch_details": True,
                 "workers": ["watch"],
                 "capabilities": [],
                 "rate_limit": {"requests_per_minute": 6000, "max_concurrency": 1},

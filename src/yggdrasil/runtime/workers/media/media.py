@@ -237,7 +237,19 @@ class MediaWorker:
             },
             extracted_at=artifact.fetched_at,
         )
-        self._record_store.save(record)
+        pool: str | None = None
+        archetype: str | None = None
+        if self._sites_dir is not None:
+            manifest_path = self._sites_dir / task.site_id / "manifest.yaml"
+            if manifest_path.is_file():
+                from yggdrasil.runtime.plugin_loader import load_manifest
+
+                manifest = load_manifest(self._sites_dir, task.site_id)
+                pool = manifest.pool
+                archetype = manifest.archetype_for(schema_id)
+        self._record_store.save(
+            record, pool=pool, archetype=archetype
+        )
         self._event_store.append(
             Event(
                 event_id=new_id(),

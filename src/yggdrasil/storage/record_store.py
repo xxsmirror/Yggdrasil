@@ -17,6 +17,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.contracts.archetype import (
+    DEFAULT_ARCHETYPE,
+    DEFAULT_POOL,
+    resolve_archetype,
+    resolve_pool,
+)
 from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.record import Record
 
@@ -86,16 +92,30 @@ class RecordStore:
                 entity_key     TEXT NOT NULL,
                 content_hash   TEXT NOT NULL,
                 data           TEXT NOT NULL,
-                extracted_at   TEXT NOT NULL
+                extracted_at   TEXT NOT NULL,
+                pool           TEXT NOT NULL DEFAULT 'default',
+                archetype      TEXT NOT NULL DEFAULT 'snapshot'
             );
             """
         )
+        cur.close()
+        # Legacy DBs lack pool/archetype columns: migrate BEFORE indexing them.
+        self._migrate_metadata_columns()
+        cur = self._conn.cursor()
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_site_entity "
             "ON records(site_id, entity_key, extracted_at);"
         )
         cur.execute(
             "CREATE INDEX IF NOT EXISTS idx_records_site ON records(site_id);"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_site_pool_archetype "
+            "ON records(site_id, pool, archetype, extracted_at);"
+        )
+        cur.execute(
+            "CREATE INDEX IF NOT EXISTS idx_records_pool_archetype "
+            "ON records(pool, archetype, extracted_at);"
         )
         cur.execute(
             """
@@ -117,6 +137,65 @@ class RecordStore:
         )
         cur.close()
         self._backfill_entity_latest()
+
+    def _migrate_metadata_columns(self) -> None:
+        """Idempotently add ``pool``/``archetype`` to legacy DBs and backfill.
+
+        Existing rows are never dropped or rewritten when both columns already
+        exist. When a column is added by this migration, existing rows are
+        backfilled from their ``(site_id, schema_id)`` defaults.
+        """
+        cur = self._conn.cursor()
+        try:
+            cur.execute("PRAGMA table_info(records);")
+            columns = {str(row["name"]) for row in cur.fetchall()}
+            added_pool = "pool" not in columns
+            added_archetype = "archetype" not in columns
+            if added_pool:
+                cur.execute(
+                    f"ALTER TABLE records ADD COLUMN pool TEXT NOT NULL "
+                    f"DEFAULT '{DEFAULT_POOL}';"
+                )
+            if added_archetype:
+                cur.execute(
+                    f"ALTER TABLE records ADD COLUMN archetype TEXT NOT NULL "
+                    f"DEFAULT '{DEFAULT_ARCHETYPE}';"
+                )
+            if added_pool or added_archetype:
+                cur.execute("SELECT record_id, site_id, schema_id FROM records;")
+                rows = cur.fetchall()
+                for row in rows:
+                    updates: list[str] = []
+                    params: list[Any] = []
+                    if added_pool:
+                        updates.append("pool = ?")
+                        params.append(
+                            resolve_pool(
+                                schema_id=row["schema_id"], site_id=row["site_id"]
+                            )
+                        )
+                    if added_archetype:
+                        updates.append("archetype = ?")
+                        params.append(resolve_archetype(schema_id=row["schema_id"]))
+                    params.append(row["record_id"])
+                    cur.execute(
+                        f"UPDATE records SET {', '.join(updates)} "
+                        "WHERE record_id = ?;",
+                        params,
+                    )
+            else:
+                # Repair any legacy blank values without touching explicit ones.
+                cur.execute(
+                    "UPDATE records SET pool = ? WHERE pool IS NULL OR pool = '';",
+                    (DEFAULT_POOL,),
+                )
+                cur.execute(
+                    "UPDATE records SET archetype = ? "
+                    "WHERE archetype IS NULL OR archetype = '';",
+                    (DEFAULT_ARCHETYPE,),
+                )
+        finally:
+            cur.close()
 
     def _backfill_entity_latest(self) -> None:
         """One-time backfill from legacy ``records`` when ``entity_latest`` is empty."""
@@ -175,11 +254,35 @@ class RecordStore:
             content_hash=row["content_hash"],
             data=json.loads(row["data"]),
             extracted_at=_parse_dt(row["extracted_at"]),
+            pool=row["pool"],
+            archetype=row["archetype"],
         )
 
-    def save(self, record: Record, *, now: datetime | None = None) -> None:
-        """Atomically upsert ``record`` and its ``entity_latest`` anchor."""
+    def save(
+        self,
+        record: Record,
+        *,
+        now: datetime | None = None,
+        pool: str | None = None,
+        archetype: str | None = None,
+    ) -> None:
+        """Atomically upsert ``record`` and its ``entity_latest`` anchor.
+
+        ``pool`` / ``archetype`` override the record's own fields; when neither
+        is provided the generic schema/site defaults are resolved so every row
+        always lands with concrete metadata.
+        """
         ts_iso = _iso(now) if now is not None else _iso(record.extracted_at)
+        resolved_pool = (
+            pool
+            or record.pool
+            or resolve_pool(schema_id=record.schema_id, site_id=record.site_id)
+        )
+        resolved_archetype = (
+            archetype
+            or record.archetype
+            or resolve_archetype(schema_id=record.schema_id)
+        )
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE;")
@@ -187,8 +290,9 @@ class RecordStore:
                 """
                 INSERT INTO records (
                     record_id, site_id, task_id, artifact_id, schema_id,
-                    schema_version, entity_key, content_hash, data, extracted_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    schema_version, entity_key, content_hash, data, extracted_at,
+                    pool, archetype
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(record_id) DO UPDATE SET
                     site_id = excluded.site_id,
                     task_id = excluded.task_id,
@@ -198,7 +302,9 @@ class RecordStore:
                     entity_key = excluded.entity_key,
                     content_hash = excluded.content_hash,
                     data = excluded.data,
-                    extracted_at = excluded.extracted_at
+                    extracted_at = excluded.extracted_at,
+                    pool = excluded.pool,
+                    archetype = excluded.archetype
                 """,
                 (
                     record.record_id,
@@ -211,6 +317,8 @@ class RecordStore:
                     record.content_hash,
                     json.dumps(record.data, ensure_ascii=False),
                     _iso(record.extracted_at),
+                    resolved_pool,
+                    resolved_archetype,
                 ),
             )
             cur.execute(

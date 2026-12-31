@@ -242,4 +242,24 @@ def test_run_watch_once_artifacts_and_diff(tmp_path: Path):
     assert r3.succeeded
     assert r3.diff_count == 1
     assert len(r3.records) == 1
-    assert len(r3.graph_tasks) == 1
+    assert r3.graph_tasks == []  # fetch_details defaults to False (no zombie fetch_entity)
+
+    body_v3 = _payload(
+        [
+            _entry("b1", "书一", new_rating=920, reading_count=100),
+            _entry("b2", "书二", new_rating=950, reading_count=200),
+        ]
+    )
+    fake.add(URL_RISING, body_v3, content_type="application/json")
+    r4 = run_watch_once(
+        SITE_ID,
+        tmp_path=tmp_path,
+        sites_dir=SITES_ROOT,
+        action="poll_rising",
+        target_url=URL_RISING,
+        params={"board": "rising", "fetch_details": True},
+        transport=fake,
+    )
+    assert r4.succeeded
+    assert r4.diff_count == 1
+    assert len(r4.graph_tasks) == 1

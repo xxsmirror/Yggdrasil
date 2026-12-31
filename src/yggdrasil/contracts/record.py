@@ -7,6 +7,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from yggdrasil.contracts.archetype import Archetype
+
 SHA256_HEX_LEN = 64
 
 
@@ -25,3 +27,7 @@ class Record(BaseModel):
     content_hash: str = Field(min_length=SHA256_HEX_LEN, max_length=SHA256_HEX_LEN)
     data: dict[str, Any]
     extracted_at: datetime
+    # Logical single-DB partition and data archetype; resolved by workers from
+    # the site manifest, or by RecordStore from generic schema/site defaults.
+    pool: str | None = None
+    archetype: Archetype | None = None

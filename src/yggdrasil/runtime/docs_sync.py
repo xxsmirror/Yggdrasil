@@ -208,8 +208,8 @@ def render_sites_catalog(
         "",
         f"## 站点清单（共 {len(manifests)} 个 `manifest.yaml`）",
         "",
-        "| site_id | mode | proxy_mode | workers | requests_per_minute | 定时 actions | 周期 |",
-        "| --- | --- | --- | --- | --- | --- | --- |",
+        "| site_id | mode | proxy_mode | pool | archetype | workers | requests_per_minute | 定时 actions | 周期 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for m in manifests:
         enabled_or_all = list(m.schedules)
@@ -226,6 +226,8 @@ def render_sites_catalog(
             f"`{m.site_id}`",
             f"`{m.mode}`",
             f"`{m.proxy_mode}`",
+            f"`{m.pool}`",
+            f"`{m.archetype_for()}`",
             _escape_cell(", ".join(m.workers)),
             str(m.rate_limit.requests_per_minute),
             actions,

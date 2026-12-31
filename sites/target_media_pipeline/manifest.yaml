@@ -2,6 +2,8 @@ site_id: target_media_pipeline
 name: Media Pipeline Site
 version: "1.0"
 mode: full
+pool: test_targets
+archetype: snapshot
 workers:
   - graph
   - media

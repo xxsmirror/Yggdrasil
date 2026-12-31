@@ -219,11 +219,25 @@ def test_run_watch_once_diff_and_raw_json_artifact(tmp_path: Path) -> None:
         params={"board": "top_sellers"},
         transport=fake,
     )
-    assert r3.succeeded and r3.diff_count == 1 and len(r3.graph_tasks) == 1
+    assert r3.succeeded and r3.diff_count == 1 and r3.graph_tasks == []
+
+    changed2 = dict(items[1], final_price=13900, discount_percent=60)
+    body4 = _payload("top_sellers", [items[0], changed2])
+    fake.add(URL, body4, content_type="application/json")
+    r4 = run_watch_once(
+        SITE_ID,
+        tmp_path=tmp_path,
+        sites_dir=SITES_ROOT,
+        action="poll_top_sellers",
+        target_url=URL,
+        params={"board": "top_sellers", "fetch_details": True},
+        transport=fake,
+    )
+    assert r4.succeeded and r4.diff_count == 1 and len(r4.graph_tasks) == 1
 
     specials_body = _payload("specials", items)
     fake.add(URL, specials_body, content_type="application/json")
-    r4 = run_watch_once(
+    r5 = run_watch_once(
         SITE_ID,
         tmp_path=tmp_path,
         sites_dir=SITES_ROOT,
@@ -232,5 +246,5 @@ def test_run_watch_once_diff_and_raw_json_artifact(tmp_path: Path) -> None:
         params={"board": "specials"},
         transport=fake,
     )
-    assert r4.succeeded and r4.diff_count == 2
-    assert all(r.data["board"] == "specials" for r in r4.records)
+    assert r5.succeeded and r5.diff_count == 2
+    assert all(r.data["board"] == "specials" for r in r5.records)
