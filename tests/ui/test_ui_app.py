@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import tomllib
 import types
 from datetime import UTC, datetime, timedelta
@@ -47,10 +48,12 @@ def _write_site(
     schedules: list[dict[str, Any]] | None = None,
     entry_action: str = "poll",
     rpm: int = 20,
+    pool: str | None = None,
+    archetype: str | None = None,
 ) -> None:
     d = sites_dir / site_id
     d.mkdir(parents=True, exist_ok=True)
-    manifest = {
+    manifest: dict[str, Any] = {
         "site_id": site_id,
         "name": site_id,
         "version": "1.0",
@@ -69,6 +72,10 @@ def _write_site(
         },
         "schedules": schedules or [],
     }
+    if pool is not None:
+        manifest["pool"] = pool
+    if archetype is not None:
+        manifest["archetype"] = archetype
     (d / "manifest.yaml").write_text(
         yaml.safe_dump(manifest, allow_unicode=True), encoding="utf-8"
     )
@@ -264,10 +271,22 @@ def test_index_serves_warm_paper_page(client: TestClient) -> None:
         "自动定时采集",
         "上次自动执行",
         "体检",
-        "最新榜单浏览器",
+        "入库抽检台",
         "最近任务与报错",
+        "业务池",
+        "全部业务",
+        "显示测试站点",
+        "复制命令",
+        "查看排队分布",
+        "折叠表格",
     ):
         assert label in html, f"missing UI label: {label}"
+    # Slice 12B defaults: test targets hidden, records limit 15, scroll container.
+    assert re.search(r'id="chk-show-tests"\s*/>', html)
+    assert 'id="chk-show-tests" checked' not in html
+    assert '<option value="15" selected>15 条</option>' in html
+    assert "max-height: 460px" in html and "overflow-y: auto" in html
+    assert 'id="records-scroll"' in html and 'id="record-drawer"' in html
     # Preview checkbox is checked by default for accident prevention.
     assert re.search(r'id="chk-dry-run"[^>]*\schecked', html)
     # Jargon / raw CLI formula removed from user-facing copy.
@@ -311,8 +330,13 @@ def test_sites_endpoint(client: TestClient) -> None:
     assert alpha["requests_per_minute"] == 15
     assert alpha["actions"] == ["poll", "top_board"]
     assert [sc["action"] for sc in alpha["schedules"]] == ["poll", "top_board"]
+    assert alpha["pool"] == "default"
+    assert alpha["archetype"] == "snapshot"
+    assert alpha["action_workers"] == {"poll": "watch", "top_board": "watch"}
     beta = next(s for s in sites if s["site_id"] == "beta_feed")
     assert beta["actions"] == ["fetch_page"]
+    assert beta["pool"] == "default"
+    assert beta["archetype"] == "snapshot"
 
 
 def test_site_test_endpoint_success_and_isolation(
@@ -954,3 +978,341 @@ def test_maintenance_endpoints_return_409_on_lock_and_daemon_skips(
     # Once the lock is released, real GC succeeds again.
     after = c.post("/api/actions/gc", json={"dry_run": False})
     assert after.status_code == 200 and after.json()["ok"] is True
+
+
+def test_sites_pool_archetype_and_test_target_filter(tmp_path: Path) -> None:
+    sites_dir = tmp_path / "sites"
+    sites_dir.mkdir()
+    _write_site(
+        sites_dir, "rank_site", pool="daily_ranks", archetype="snapshot", rpm=10
+    )
+    _write_site(
+        sites_dir,
+        "doc_site",
+        mode="full",
+        entry_action="crawl",
+        pool="corpus",
+        archetype="document",
+        rpm=12,
+    )
+    _write_site(
+        sites_dir,
+        "target_demo",
+        pool="test_targets",
+        archetype="snapshot",
+        rpm=5,
+    )
+    app = create_app(data_dir=tmp_path / "data", sites_dir=sites_dir)
+    c = TestClient(app)
+
+    default_sites = c.get("/api/sites").json()
+    assert {s["site_id"] for s in default_sites} == {"rank_site", "doc_site"}
+    doc = next(s for s in default_sites if s["site_id"] == "doc_site")
+    assert doc["pool"] == "corpus"
+    assert doc["archetype"] == "document"
+    rank = next(s for s in default_sites if s["site_id"] == "rank_site")
+    assert rank["pool"] == "daily_ranks" and rank["archetype"] == "snapshot"
+
+    all_sites = c.get("/api/sites", params={"include_test_targets": "true"}).json()
+    assert {s["site_id"] for s in all_sites} == {"rank_site", "doc_site", "target_demo"}
+    target = next(s for s in all_sites if s["site_id"] == "target_demo")
+    assert target["pool"] == "test_targets"
+
+    # Overview keeps all sites (so health/pool pills can aggregate every pool).
+    overview = c.get("/api/overview").json()
+    assert {s["site_id"] for s in overview["sites"]} == {
+        "rank_site",
+        "doc_site",
+        "target_demo",
+    }
+
+
+def test_records_pool_archetype_filters_snapshot_order_and_detail(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    batch = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+    store = RecordStore(data_dir / "records.db")
+    try:
+        for rid, rank in (("s3", 3), ("s1", 1), ("s2", 2), ("sn", None)):
+            payload: dict[str, Any] = {"board": "hot", "title": f"Rank {rid}"}
+            if rank is not None:
+                payload["rank"] = rank
+            store.save(
+                Record(
+                    record_id=rid,
+                    site_id="rank_site",
+                    task_id="t1",
+                    schema_id="ranking.item",
+                    schema_version="1.0",
+                    entity_key=f"e-{rid}",
+                    content_hash="a" * 64,
+                    data=payload,
+                    extracted_at=batch,
+                ),
+                pool="daily_ranks",
+                archetype="snapshot",
+            )
+        store.save(
+            Record(
+                record_id="old1",
+                site_id="rank_site",
+                task_id="t0",
+                schema_id="ranking.item",
+                schema_version="1.0",
+                entity_key="e-old",
+                content_hash="b" * 64,
+                data={"board": "hot", "rank": 1, "title": "Old batch"},
+                extracted_at=batch - timedelta(hours=1),
+            ),
+            pool="daily_ranks",
+            archetype="snapshot",
+        )
+        store.save(
+            Record(
+                record_id="d1",
+                site_id="doc_site",
+                task_id="t2",
+                schema_id="article.item",
+                schema_version="1.0",
+                entity_key="doc-1",
+                content_hash="c" * 64,
+                data={
+                    "title": "长文一",
+                    "url": "https://example.org/d1",
+                    "domain_tag": "psychology",
+                    "word_count": 1200,
+                    "published_at": "2026-11-30",
+                    "content_markdown": "# 标题\n\n正文内容",
+                },
+                extracted_at=batch + timedelta(minutes=1),
+            ),
+            pool="corpus",
+            archetype="document",
+        )
+        store.save(
+            Record(
+                record_id="d2",
+                site_id="doc_site",
+                task_id="t3",
+                schema_id="article.item",
+                schema_version="1.0",
+                entity_key="doc-2",
+                content_hash="d" * 64,
+                data={
+                    "title": "长文二",
+                    "domain_tag": "finance_econ",
+                    "word_count": 800,
+                    "content_markdown": "正文二",
+                },
+                extracted_at=batch + timedelta(minutes=2),
+            ),
+            pool="corpus",
+            archetype="document",
+        )
+        store.save(
+            Record(
+                record_id="a1",
+                site_id="asset_site",
+                task_id="t4",
+                schema_id="media.file",
+                schema_version="1.0",
+                entity_key="asset-1",
+                content_hash="e" * 64,
+                data={
+                    "title": "PDF 原件",
+                    "mime_type": "application/pdf",
+                    "file_size": 2048,
+                    "sha256": "abcdef012345" + "0" * 52,
+                    "local_path": "media/ab/abcdef.pdf",
+                    "extracted_text": "提取内容",
+                },
+                extracted_at=batch + timedelta(minutes=3),
+            ),
+            pool="default",
+            archetype="asset",
+        )
+    finally:
+        store.close()
+
+    app = create_app(data_dir=data_dir, sites_dir=tmp_path / "sites")
+    c = TestClient(app)
+
+    snap = c.get(
+        "/api/records",
+        params={
+            "pool": "daily_ranks",
+            "archetype": "snapshot",
+            "site_id": "rank_site",
+            "board": "hot",
+            "limit": 50,
+        },
+    ).json()
+    assert snap["count"] == 5
+    assert [r["rank"] for r in snap["records"][:4]] == [1, 2, 3, None]
+    assert snap["records"][3]["entity_key"] == "e-sn"
+    assert snap["records"][4]["record_id"] == "old1"  # older batch comes after
+
+    docs = c.get("/api/records", params={"pool": "corpus"}).json()
+    assert docs["count"] == 2
+    assert {r["archetype"] for r in docs["records"]} == {"document"}
+    assert docs["records"][0]["record_id"] == "d2"  # non-snapshot: newest first
+    assert "corpus" in docs["pools"] and "document" in docs["archetypes"]
+    assert "daily_ranks" in docs["pools"]
+
+    by_arch = c.get(
+        "/api/records", params={"archetype": "document", "site_id": "doc_site"}
+    ).json()
+    assert by_arch["count"] == 2
+
+    assets = c.get("/api/records", params={"archetype": "asset"}).json()
+    assert assets["count"] == 1
+    asset = assets["records"][0]
+    assert asset["mime_type"] == "application/pdf"
+    assert asset["sha256_short"] == "abcdef012345"
+    assert asset["local_path"] == "media/ab/abcdef.pdf"
+    assert asset["has_extracted_text"] is True
+
+    detail = c.get("/api/records/d1").json()
+    assert detail["record_id"] == "d1"
+    assert detail["pool"] == "corpus" and detail["archetype"] == "document"
+    assert detail["content_markdown"] == "# 标题\n\n正文内容"
+    assert detail["domain_tag"] == "psychology"
+    assert c.get("/api/records/missing-record").status_code == 404
+
+
+def test_site_run_endpoint_non_blocking_limit_and_duplicate_guard(
+    client: TestClient, env: dict[str, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    captured: dict[str, Any] = {}
+
+    def fake_pool(worker_type: str, data_dir: Path, sites_dir: Path, **kwargs: Any) -> PoolStats:
+        captured.update(
+            worker_type=worker_type,
+            data_dir=Path(data_dir),
+            sites_dir=Path(sites_dir),
+            **kwargs,
+        )
+        started.set()
+        assert release.wait(5.0)
+        return PoolStats(processed=1, succeeded=1, failed=0)
+
+    monkeypatch.setattr(service, "run_worker_pool", fake_pool)
+    service._SITE_RUNS.clear()
+    try:
+        t0 = time.perf_counter()
+        resp = client.post(
+            "/api/sites/alpha_rank/run",
+            json={"action": "top_board", "limit": 7},
+        )
+        elapsed = time.perf_counter() - t0
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["ok"] is True and body["started"] is True and body["running"] is True
+        assert body["action"] == "top_board" and body["limit"] == 7
+        assert body["params"]["limit"] == 7
+        assert elapsed < 1.0, "single-site run must not block the HTTP request"
+
+        assert started.wait(timeout=3.0)
+        dup = client.post(
+            "/api/sites/alpha_rank/run",
+            json={"action": "top_board", "limit": 7},
+        ).json()
+        assert dup["started"] is False and dup["running"] is True
+        assert "正在运行" in dup["message"]
+
+        assert captured["worker_type"] == "watch"
+        assert captured["site_id"] == "alpha_rank"
+        assert captured["concurrency"] == 1 and captured["max_tasks"] == 1000
+        assert captured["data_dir"] == env["data_dir"]
+
+        store = TaskStore(env["data_dir"] / "tasks.db")
+        try:
+            tasks = [t for t in store.list_tasks(limit=100) if t.action == "top_board"]
+        finally:
+            store.close()
+        assert tasks and tasks[-1].site_id == "alpha_rank"
+        assert tasks[-1].params.get("limit") == 7
+
+        release.set()
+        deadline = time.time() + 3.0
+        state: dict[str, Any] | None = None
+        while time.time() < deadline:
+            runs = client.get("/api/sites/runs").json()["runs"]
+            state = runs.get("alpha_rank")
+            if state and not state["running"]:
+                break
+            time.sleep(0.02)
+        assert state is not None and state["running"] is False
+        assert state["status"] == "ok" and state["processed"] == 1
+
+        # Out-of-range limit is rejected before launching any background work.
+        bad = client.post("/api/sites/alpha_rank/run", json={"limit": 999}).json()
+        assert bad["ok"] is False and bad["started"] is False
+    finally:
+        release.set()
+        service._SITE_RUNS.clear()
+
+
+def test_queue_preview_and_purge_dry_run_protection(
+    client: TestClient, env: dict[str, Path]
+) -> None:
+    store = TaskStore(env["data_dir"] / "tasks.db")
+    try:
+        now = T0 + timedelta(hours=2)
+        store.enqueue(_make_task("alpha_rank", "poll", "p1", now), now=now)
+        store.enqueue(_make_task("alpha_rank", "poll", "p2", now), now=now)
+        store.enqueue(
+            _make_task("beta_feed", "fetch_page", "p3", now, worker_type="watch"),
+            now=now,
+        )
+    finally:
+        store.close()
+
+    queue = client.get("/api/tasks/queue").json()
+    assert queue["total"] == 3
+    by_key = {
+        (g["site_id"], g["worker_type"], g["action"]): g["count"]
+        for g in queue["groups"]
+    }
+    assert by_key[("alpha_rank", "watch", "poll")] == 2
+    assert by_key[("beta_feed", "watch", "fetch_page")] == 1
+
+    # Default (omitted dry_run) must be preview-only and delete nothing.
+    preview_default = client.post("/api/tasks/purge", json={}).json()
+    assert preview_default["dry_run"] is True
+    assert preview_default["total"] == 3 and preview_default["deleted"] == 0
+    assert client.get("/api/tasks/queue").json()["total"] == 3
+
+    preview = client.post(
+        "/api/tasks/purge",
+        json={
+            "site_id": "alpha_rank",
+            "worker_type": "watch",
+            "action": "poll",
+            "dry_run": True,
+        },
+    ).json()
+    assert preview["dry_run"] is True
+    assert preview["total"] == 2 and preview["deleted"] == 0
+    assert client.get("/api/tasks/queue").json()["total"] == 3
+
+    applied = client.post(
+        "/api/tasks/purge",
+        json={
+            "site_id": "alpha_rank",
+            "worker_type": "watch",
+            "action": "poll",
+            "dry_run": False,
+        },
+    ).json()
+    assert applied["dry_run"] is False
+    assert applied["deleted"] == 2
+    after = client.get("/api/tasks/queue").json()
+    assert after["total"] == 1
+    assert after["groups"][0]["site_id"] == "beta_feed"
+
+    # Non-pending rows (retry_wait / dead_letter / succeeded) are untouched.
+    tasks = client.get("/api/tasks", params={"limit": 50}).json()
+    assert tasks["count"] == 4

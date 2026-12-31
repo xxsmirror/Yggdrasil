@@ -1,8 +1,30 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 12A 核心架构止血与元模型升级（关闭榜单隐式详情派生 + `ygg tasks purge` + 5 种 `archetype` 与单库逻辑分池 `pool`）** — **DONE（离线验证全绿：420 passed；等待用户本机清理积压与实弹验收，未执行 Git 提交）**。
-- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Slice 11B 已提交 `151a13d`；当前未提交工作树含 Slice 11B 实弹验收修复 + Slice 11C + Slice 12A。
+- Active Stage: **Slice 12B 单库分池控制台改造（采集车间操作台 + 零记忆 CLI 命令复制 + 按原形自适应抽检）** — **DONE（离线验证全绿：424 passed；等待用户本机打开浏览器验收，未执行 Git 提交）**。
+- Completed: Stage 1–6B 全部完成并打标（v1.0.0 / v1.0.1 / v1.1.0）；Slice 7–10C 均已提交（最新 `1d4c61a`）；Slice 11B 已提交 `151a13d`；当前未提交工作树含 Slice 11B 实弹验收修复 + Slice 11C + Slice 12A + Slice 12B。
+
+## Slice 12B Completion Record（单库分池控制台改造：采集车间操作台 + 零记忆命令复制 + 自适应抽检）
+- **1. 顶部业务池导航与队列健康透视**
+  - `ui/service.py` 的 `list_sites(sites_dir, include_test_targets=False)` 新增 `pool`（含 `target_*` 回退 `test_targets`）、`archetype`（`manifest.archetype_for()`）、`fetch_details`、`action_workers`、`action_urls`、`export_entry_worker`；默认过滤 `pool == "test_targets"`，`/api/sites?include_test_targets=true` 按需展开；`overview` 仍聚合全部站点（含测试靶场）供业务池胶囊与健康透视使用。
+  - 前端顶部新增业务池胶囊（`全部业务` + 动态汇总池如 `daily_ranks`/`corpus`），站点列表按选中池过滤；标题旁提供默认不勾选的「显示测试站点」开关。保留原定时采集与维护操作；任务概况旁新增「查看排队分布」折叠区，展示按 `site_id / worker_type / action` 分组的 `pending` 计数。
+  - 后端新增只读 `GET /api/tasks/queue`（`queue_pending_groups`）与 `POST /api/tasks/purge`（`purge_pending_tasks`，仅允许清理 `pending`，`dry_run` 缺省 `True`）；前端采用「预览（dry-run）→ 二次确认执行（apply）」受控流程。
+- **2. 站点列表操作台「三件套」**
+  - 每行展示 `site_id`、业务池、`archetype` 标签、代理策略、限速与最近健康状态。
+  - 「运行」：`POST /api/sites/{site_id}/run` 由 `start_site_run` 复用 `resolve_action_target` + 安全 `TaskStore.enqueue`（`ui-run:{site}:{action}:{uuid}` 幂等键），守护线程执行 `run_worker_pool(..., site_id=site_id, concurrency=1, max_tasks=1000)`，不阻塞 HTTP 请求且同站点运行中防重复触发；`limit`（1~200）校验后写入 `task.params`，前端对 `archetype == "document"`（或含 `crawl`）站点提供紧凑数字输入框（默认 5）；`GET /api/sites/runs` 供前端轮询状态并自动刷新。
+  - 「体检」保留原隔离试跑与动作选择；「复制命令」一键复制（含剪贴板降级选中文本与行下展开文本框）标准 `ygg enqueue ... [--payload-json '{"limit": N}']` + `ygg run --worker ... --site ... --max-tasks 1000` 命令。
+- **3. 入库抽检台（瘦身 + 排序修复 + 按原形自适应）**
+  - 默认条数 50 → 15（下拉 15/30/50/100）；`#records-scroll` 固定 `max-height:460px; overflow-y:auto` + 吸顶表头，并提供「折叠 / 展开」切换。
+  - `/api/records` 支持 `pool`/`archetype`/`site_id`/`board`/`q` 筛选并返回 `pools`/`archetypes` 选项及记录元数据；排序修复：`snapshot` 按 `extracted_at DESC`（最新批次）+ 同站同榜 `rank ASC`（缺失 `rank` 排末尾），其他原形按入库时间降序；旧库缺 `pool`/`archetype` 列时用 SQL 回退表达式兼容只读打开。
+  - 新增只读 `GET /api/records/{record_id}` 返回完整记录（含 `content_markdown`）；前端按当前数据原形自适应渲染：`snapshot` 紧凑榜单表；`document` 长文表（标题/领域/词数/发布日期/来源），点击行打开右侧抽屉预览清洗后 Markdown；`event`/`entity` 通用表；`asset` 展示 `mime_type`/`file_size`/`sha256` 前 12 位/`local_path`/是否有提取文本。
+- **4. 测试与验证**
+  - 更新 `tests/ui/test_ui_app.py`：新增 4 项覆盖 `/api/sites` 的 pool/archetype 与 `test_targets` 过滤、records 的 pool/archetype 筛选与 snapshot 排名升序 + document 详情预览、单站运行接口 `limit` 透传/按站隔离/非阻塞/防重入、队列预览与清理 `dry_run` 保护；既有 UI 标签与默认值断言同步更新。零真实网络请求。
+  - `ruff check src sites tests` → **All checks passed!**；`python -m yggdrasil docs sync --check` → 两份自动文档均 `[ok]`；全量 `pytest -q`（Conda `Yggdrasil`、工作区 `.tmp_pytest` TEMP/`--basetemp`）→ **424 passed, 1 warning in 153.51s**（Slice 12A 基线 420，净增 4 项；唯一 warning 仍为 Starlette TestClient httpx 上游弃用提示；含 AST 架构审计与 `ygg-export` 黑盒冒烟）；node 语法检查前端内联脚本通过。
+  - 红线遵守：仅改动 `src/yggdrasil/ui/**`、`tests/ui/test_ui_app.py`、`docs/ARCHITECTURE_MAP.md`、`HANDOFF.md`；零触碰 `sites/`、`.ygg_corpus/`、`scripts/run_corpus.ps1`、`ygg-export` 边界；未执行 `git commit`。
+- **5. 用户本机浏览器验收建议**
+  1. 激活 Conda `Yggdrasil` 后运行 `ygg ui`（或双击 `scripts/start_ygg.bat`），确认顶部业务池胶囊、默认隐藏 `target_*` 与「显示测试站点」开关。
+  2. 在站点列表点「复制命令」核对当前 action 与 `limit`；对长文站（`.ygg_corpus` 需在对应 data-dir 下启动）尝试「运行」与 `limit` 输入，确认页面不卡顿、重复点击被拦截。
+  3. 展开「查看排队分布」执行一次预览（不删）再确认清理；在入库抽检台切换业务池/数据原形，检查 snapshot 排名顺序、document 行点击正文抽屉与 asset 字段展示。
 - Quick handoff tip for next window：本机 `python` 默认指向 Conda base（未装依赖），运行测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或先激活 `conda activate Yggdrasil`）；本机系统 Temp 目录存在 ACL 异常，跑 `pytest` 建议将 `TEMP`/`TMP` 指到工作区临时目录并配 `--basetemp`（如 `.tmp_pytest`）。`.bat` 文件已存为 **纯 ASCII + 第 2 行 `chcp 65001 >nul`**（规避 cmd.exe UTF-8 多字节偏移截断命令的实测坑），中文提示由 UTF-8 BOM 的 `scripts/ui_background.ps1` 输出；修改中文 `.bat` 时切勿直接塞多字节中文行。
 
 ## Slice 12A Completion Record（核心架构止血与元模型升级：关闭榜单隐式详情派生 + 队列清理 CLI + 5 原形/单库分池）

@@ -103,9 +103,33 @@ def create_app(
         return service.overview(data_path, sites_path)
 
     @app.get("/api/sites")
-    def api_sites() -> list[dict[str, Any]]:
-        """Return manifest summaries for all registered site plugins."""
-        return service.list_sites(sites_path)
+    def api_sites(include_test_targets: bool = False) -> list[dict[str, Any]]:
+        """Return manifest summaries (test-target pool hidden unless requested)."""
+        return service.list_sites(
+            sites_path, include_test_targets=include_test_targets
+        )
+
+    @app.get("/api/sites/runs")
+    def api_site_runs() -> dict[str, Any]:
+        """Return per-site background collection run states."""
+        return {"runs": service.get_site_run_states()}
+
+    @app.post("/api/sites/{site_id}/run")
+    def api_site_run(
+        site_id: str,
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Start a real single-site collection in the background (non-blocking)."""
+        action = payload.get("action") if payload else None
+        limit = payload.get("limit") if payload else None
+        action_str = str(action).strip() if action is not None else None
+        return service.start_site_run(
+            site_id,
+            action=action_str or None,
+            limit=limit,
+            sites_dir=sites_path,
+            data_dir=data_path,
+        )
 
     @app.post("/api/sites/{site_id}/test")
     def api_site_test(
@@ -126,20 +150,35 @@ def create_app(
     def api_records(
         site_id: str | None = None,
         board: str | None = None,
+        pool: str | None = None,
+        archetype: str | None = None,
         q: str | None = None,
-        limit: int = Query(default=50, ge=1, le=500),
+        limit: int = Query(default=15, ge=1, le=500),
     ) -> dict[str, Any]:
         """Read-only query of hot ``records.db`` with filter options."""
         result = service.query_records(
             data_path,
             site_id=site_id or None,
             board=board or None,
+            pool=pool or None,
+            archetype=archetype or None,
             q=q or None,
             limit=limit,
         )
-        known_sites = {s["site_id"] for s in service.list_sites(sites_path)}
+        known_sites = {
+            s["site_id"]
+            for s in service.list_sites(sites_path, include_test_targets=True)
+        }
         result["sites"] = sorted(set(result["sites"]) | known_sites)
         return result
+
+    @app.get("/api/records/{record_id}")
+    def api_record_detail(record_id: str) -> dict[str, Any]:
+        """Return one full record (including cleaned ``content_markdown``)."""
+        detail = service.get_record_detail(data_path, record_id)
+        if detail is None:
+            raise HTTPException(status_code=404, detail="record not found")
+        return detail
 
     @app.get("/api/tasks")
     def api_tasks(
@@ -148,6 +187,29 @@ def create_app(
     ) -> dict[str, Any]:
         """Read-only query of recent ``tasks.db`` ledger entries."""
         return service.query_tasks(data_path, limit=limit, status=status or None)
+
+    @app.get("/api/tasks/queue")
+    def api_tasks_queue() -> dict[str, Any]:
+        """Return grouped pending task counts by site/worker/action."""
+        return service.queue_pending_groups(data_path)
+
+    @app.post("/api/tasks/purge")
+    def api_tasks_purge(
+        payload: dict[str, Any] | None = Body(default=None),
+    ) -> dict[str, Any]:
+        """Preview or apply pending-only task purge (dry_run defaults to True)."""
+        data = payload or {}
+        dry_run = bool(data.get("dry_run", True))
+        site_id = data.get("site_id")
+        worker_type = data.get("worker_type")
+        action = data.get("action")
+        return service.purge_pending_tasks(
+            data_path,
+            site_id=str(site_id).strip() if site_id else None,
+            worker_type=str(worker_type).strip() if worker_type else None,
+            action=str(action).strip() if action else None,
+            dry_run=dry_run,
+        )
 
     @app.post("/api/actions/collect")
     def api_action_collect() -> dict[str, Any]:

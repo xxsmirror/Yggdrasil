@@ -261,6 +261,66 @@
     .help-card ul { margin: 6px 0; padding-left: 20px; }
     .help-tip { background: var(--teal-soft); color: var(--teal-deep); border-radius: 10px; padding: 10px 14px; font-size: 13px; margin-top: 14px; }
 
+    /* Slice 12B: pool navigation, site workbench, queue fold & inspection table */
+    .pool-bar {
+      display: flex; flex-wrap: wrap; align-items: center; gap: 10px;
+      background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+      box-shadow: var(--shadow); padding: 12px 16px; margin-bottom: 16px;
+    }
+    .pool-bar-label { font-size: 12px; font-weight: 700; color: var(--muted); letter-spacing: .04em; }
+    .pool-pills { display: flex; flex-wrap: wrap; gap: 8px; }
+    .pill {
+      border: 1px solid var(--line); background: var(--card-alt); color: var(--ink);
+      border-radius: 999px; padding: 5px 13px; font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: background .15s ease, border-color .15s ease, color .15s ease;
+    }
+    .pill:hover { background: #F2EDE3; border-color: #D5CBB9; }
+    .pill.active { background: var(--teal); border-color: var(--teal); color: #FCFBF7; }
+    .pill .pill-count { opacity: .75; margin-left: 5px; font-weight: 500; }
+
+    .section-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
+    .toggle-label {
+      display: inline-flex; align-items: center; gap: 5px; cursor: pointer; user-select: none;
+      font-size: 12px; font-weight: 600; color: var(--muted);
+    }
+    .toggle-label input { accent-color: var(--teal); width: 14px; height: 14px; cursor: pointer; }
+
+    .action-cell { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+    .limit-input {
+      width: 64px; min-height: 30px; padding: 4px 7px; font-size: 12px; text-align: center;
+      background: var(--card); border: 1px solid var(--line); border-radius: 8px;
+    }
+    .limit-label { font-size: 11px; color: var(--muted); }
+
+    tr.cmd-row td { background: var(--card-alt); border-top: 1px dashed var(--line); }
+    .cmd-pre {
+      margin: 0 0 8px; padding: 10px 12px; background: var(--card); border: 1px solid var(--line);
+      border-radius: 8px; font-family: Consolas, "SFMono-Regular", "Cascadia Mono", monospace;
+      font-size: 12px; white-space: pre-wrap; word-break: break-all; user-select: all;
+    }
+    .cmd-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+
+    .records-scroll { max-height: 460px; overflow-y: auto; }
+    .records-scroll thead th { position: sticky; top: 0; z-index: 2; }
+    tr.clickable-row { cursor: pointer; }
+    tr.clickable-row:hover td { background: #F3EFE4; }
+    .md-preview {
+      margin: 0; padding: 14px 16px; background: var(--card); border: 1px solid var(--line);
+      border-radius: 10px; white-space: pre-wrap; word-break: break-word;
+      font-family: Consolas, "SFMono-Regular", "Cascadia Mono", monospace;
+      font-size: 12.5px; line-height: 1.75; color: var(--ink);
+    }
+
+    .queue-fold { margin-top: 12px; }
+    .queue-panel {
+      margin-top: 10px; padding: 12px 14px; background: var(--card-alt);
+      border: 1px dashed var(--line); border-radius: 11px;
+    }
+    .queue-panel-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 10px; }
+    .queue-table-wrap { background: var(--card); border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+    .queue-result { margin-top: 10px; }
+    .queue-result .notice { box-shadow: none; }
+
     @media (max-width: 860px) {
       .explainer-grid { grid-template-columns: 1fr; }
     }
@@ -310,6 +370,13 @@
 
     <div class="notices" id="notices"></div>
 
+    <section class="pool-bar" aria-label="业务池导航">
+      <div class="pool-bar-label">业务池</div>
+      <div class="pool-pills" id="pool-pills">
+        <button class="pill active" type="button" data-pool="">全部业务</button>
+      </div>
+    </section>
+
     <section class="action-bar" aria-label="一键维护">
       <div class="action-bar-top">
         <div>
@@ -332,6 +399,17 @@
         <span class="muted">（作用于清理与归档；默认勾选，想真正执行时取消勾选即可）</span>
       </div>
       <div class="action-note" id="action-status" style="margin-top:6px;">默认开启「先看效果」：清理和归档只会告诉你结果预览，不会动任何数据。</div>
+      <div class="queue-fold">
+        <button class="btn btn-sm" id="btn-toggle-queue" type="button">查看排队分布 ▾</button>
+        <div class="queue-panel" id="queue-panel" hidden>
+          <div class="queue-panel-head">
+            <span class="muted">按站点 / Worker / 动作统计 pending 队列；清理前先预览（dry-run），确认后再执行。</span>
+            <button class="btn btn-sm" id="btn-purge-all-preview" type="button">预览清理全部 pending</button>
+          </div>
+          <div id="queue-groups"></div>
+          <div class="queue-result" id="queue-purge-result"></div>
+        </div>
+      </div>
     </section>
 
     <section class="stats-grid" id="stats-grid" aria-label="存储体积">
@@ -343,15 +421,21 @@
 
     <section class="section" aria-labelledby="sites-title">
       <div class="section-head">
-        <h2 id="sites-title"><span class="idx">01</span> 站点列表与一键体检</h2>
-        <span class="section-hint">体检在临时隔离库中运行，不污染正式任务队列与热库</span>
+        <h2 id="sites-title"><span class="idx">01</span> 站点采集操作台</h2>
+        <div class="section-tools">
+          <label class="toggle-label" title="按需展开 target_* 测试靶场（默认隐藏）">
+            <input type="checkbox" id="chk-show-tests" /> 显示测试站点
+          </label>
+          <span class="section-hint">体检在临时隔离库中运行，不污染正式任务队列与热库</span>
+        </div>
       </div>
       <div class="card table-scroll">
         <table>
           <thead>
             <tr>
               <th>站点</th>
-              <th>模式</th>
+              <th>业务池</th>
+              <th>数据原形</th>
               <th>网络策略</th>
               <th>限速 / 分钟</th>
               <th>近期健康</th>
@@ -360,7 +444,7 @@
             </tr>
           </thead>
           <tbody id="sites-tbody">
-            <tr><td colspan="7" class="empty">正在加载站点清单…</td></tr>
+            <tr><td colspan="8" class="empty">正在加载站点清单…</td></tr>
           </tbody>
         </table>
       </div>
@@ -368,38 +452,44 @@
 
     <section class="section" aria-labelledby="records-title">
       <div class="section-head">
-        <h2 id="records-title"><span class="idx">02</span> 最新榜单浏览器</h2>
-        <span class="section-hint" id="records-count">只读查询 records.db</span>
+        <h2 id="records-title"><span class="idx">02</span> 入库抽检台</h2>
+        <div class="section-tools">
+          <span class="section-hint" id="records-count">只读查询 records.db</span>
+          <button class="btn btn-sm" id="btn-records-collapse" type="button">折叠表格</button>
+        </div>
       </div>
       <div class="card">
         <div class="filters">
+          <label class="muted" for="filter-pool">业务池</label>
+          <select id="filter-pool" data-placeholder="全部业务池"><option value="">全部业务池</option></select>
+          <label class="muted" for="filter-archetype">数据原形</label>
+          <select id="filter-archetype" data-placeholder="全部原形"><option value="">全部原形</option></select>
           <label class="muted" for="filter-site">站点</label>
-          <select id="filter-site"><option value="">全部站点</option></select>
+          <select id="filter-site" data-placeholder="全部站点"><option value="">全部站点</option></select>
           <label class="muted" for="filter-board">榜单</label>
-          <select id="filter-board"><option value="">全部榜单</option></select>
+          <select id="filter-board" data-placeholder="全部榜单"><option value="">全部榜单</option></select>
           <input type="search" id="filter-q" placeholder="输入标题 / 实体键 / 摘要关键词即时搜索…" />
           <select id="filter-limit" title="返回条数">
+            <option value="15" selected>15 条</option>
             <option value="30">30 条</option>
-            <option value="50" selected>50 条</option>
+            <option value="50">50 条</option>
             <option value="100">100 条</option>
-            <option value="200">200 条</option>
           </select>
           <button class="btn btn-sm" id="btn-records-reset" type="button">重置筛选</button>
         </div>
-        <div class="table-scroll">
+        <div class="table-scroll records-scroll" id="records-scroll">
           <table>
-            <thead>
+            <thead id="records-thead">
               <tr>
                 <th>排名</th>
                 <th>标题 / 直达原网页</th>
                 <th>指标</th>
-                <th>摘要</th>
                 <th>标签</th>
-                <th>来源站点</th>
+                <th>来源与时间</th>
               </tr>
             </thead>
             <tbody id="records-tbody">
-              <tr><td colspan="6" class="empty">正在加载热库记录…</td></tr>
+              <tr><td colspan="5" class="empty">正在加载热库记录…</td></tr>
             </tbody>
           </table>
         </div>
@@ -459,6 +549,20 @@
     <div class="drawer-body" id="drawer-body"></div>
   </aside>
 
+  <!-- Record preview drawer (document markdown / asset / generic detail) -->
+  <div class="drawer-backdrop" id="record-backdrop"></div>
+  <aside class="drawer" id="record-drawer" aria-label="入库记录预览">
+    <div class="drawer-head">
+      <div>
+        <div class="eyebrow">Record Preview</div>
+        <h2 id="record-drawer-title" style="margin-top:4px;">入库抽检预览</h2>
+        <div class="muted" id="record-drawer-sub"></div>
+      </div>
+      <button class="btn btn-sm" id="record-drawer-close" type="button" aria-label="关闭">✕ 关闭</button>
+    </div>
+    <div class="drawer-body" id="record-drawer-body"></div>
+  </aside>
+
   <!-- Plain-language help modal -->
   <div class="help-backdrop" id="help-backdrop" role="dialog" aria-modal="true" aria-labelledby="help-title">
     <div class="help-card">
@@ -499,6 +603,14 @@
         <li><strong>报错怎么看</strong>：体检弹出的抽屉里会直接列出耗时、抓回多少条、前 5 条结果预览。失败时会显示红底「错误详情」（如超时、403/404 等）。</li>
         <li><strong>看原始快照排查</strong>：抽屉底部「原始快照路径」给出了这次试抓保存下来的网页原文位置。在文件管理器里找到它、用浏览器打开，就能看到网站当时实际返回的页面——是不是跳了登录页、弹了验证码，或者网页结构改版了，一目了然。</li>
       </ul>
+
+      <h3>5. 采集车间三件套、业务池与入库抽检台怎么用？</h3>
+      <ul>
+        <li><strong>业务池胶囊</strong>：顶部按 <code>daily_ranks</code> / <code>corpus</code> 等业务池筛选站点；<code>target_*</code> 测试靶场默认隐藏，需要时勾选站点列表旁的「显示测试站点」。</li>
+        <li><strong>运行 / 体检 / 复制命令</strong>：点「运行」会在后台真实入队并按该站点隔离消费对应 Worker，不会卡住页面，同一站点运行中防重复触发；长文站可在按钮旁直接填 <code>limit</code>（1~200）。「体检」仍是临时隔离库试跑。「复制命令」一键复制标准 CLI 入队与执行命令，免去记参数。</li>
+        <li><strong>排队分布与受控清理</strong>：任务概况旁的「查看排队分布」按站点 / Worker / 动作展示 pending 计数；清理永远先预览（dry-run），确认后才真正删除对应 pending 队列。</li>
+        <li><strong>入库抽检台</strong>：默认只显示 15 条并可折叠，表格内部滚动、表头吸顶；按业务池 / 数据原形 / 站点 / 关键词筛选。榜单（snapshot）按最新批次 + 排名升序；长文（document）点击任意一行即可预览清洗后的 Markdown 正文；资产（asset）重点展示类型、大小、SHA-256 前 12 位、本地路径与提取文本状态。</li>
+      </ul>
     </div>
   </div>
 
@@ -508,9 +620,39 @@
       const $ = (id) => document.getElementById(id);
       const state = {
         sites: [],
+        allSites: [],
+        healthBySite: {},
+        poolFilter: "",
+        showTests: false,
+        runs: {},
+        runsTimer: null,
         recordsTimer: null,
+        recordsCollapsed: false,
+        purgeFilters: null,
+        purgeTotal: 0,
         taskStatus: "",
         busy: { collect: false, gc: false, archive: false },
+      };
+      const POOL_LABELS = {
+        "": "全部业务",
+        daily_ranks: "日常榜单 daily_ranks",
+        corpus: "知识语料 corpus",
+        test_targets: "测试靶场 test_targets",
+        default: "默认池 default",
+      };
+      const ARCHETYPE_LABELS = {
+        snapshot: "snapshot 榜单",
+        document: "document 长文",
+        event: "event 事件",
+        entity: "entity 实体",
+        asset: "asset 资产",
+      };
+      const ARCHETYPE_BADGES = {
+        snapshot: "badge-teal",
+        document: "badge-amber",
+        event: "badge-neutral",
+        entity: "badge-neutral",
+        asset: "badge-red",
       };
 
       function esc(v) {
@@ -531,6 +673,26 @@
         if (Number.isNaN(d.getTime())) return String(s);
         const p = (n) => String(n).padStart(2, "0");
         return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+      }
+      function fmtBytes(n) {
+        if (n == null || n === "") return "—";
+        const num = Number(n);
+        if (!Number.isFinite(num)) return String(n);
+        const units = ["B", "KB", "MB", "GB", "TB"];
+        let v = num;
+        let idx = 0;
+        while (v >= 1024 && idx < units.length - 1) { v /= 1024; idx += 1; }
+        return `${idx === 0 ? v : v.toFixed(1)} ${units[idx]}`;
+      }
+      function poolLabel(pool) { return POOL_LABELS[pool] || pool || "全部业务"; }
+      function archetypeLabel(a) { return ARCHETYPE_LABELS[a] || a || "—"; }
+      function archetypeBadge(a) {
+        const cls = ARCHETYPE_BADGES[a] || "badge-neutral";
+        return `<span class="badge ${cls}" title="${esc(a || "")}">${esc(archetypeLabel(a))}</span>`;
+      }
+      function poolBadge(pool) {
+        const cls = pool === "test_targets" ? "badge-red" : (pool === "corpus" ? "badge-amber" : (pool === "daily_ranks" ? "badge-teal" : "badge-neutral"));
+        return `<span class="badge ${cls}">${esc(pool || "default")}</span>`;
       }
 
       function notify(kind, text, timeoutMs) {
@@ -568,19 +730,68 @@
         if (payload !== undefined) opts.body = JSON.stringify(payload);
         return fetchJson(url, opts);
       }
+      async function copyText(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          try { await navigator.clipboard.writeText(text); return true; } catch (_e) { /* fall through */ }
+        }
+        try {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand("copy");
+          ta.remove();
+          return ok;
+        } catch (_e) { return false; }
+      }
 
       function setActionNote(text) { $("action-status").textContent = text; }
 
       async function refreshAll() {
         $("btn-refresh").disabled = true;
         try {
-          await Promise.all([loadOverview(), loadRecords(), loadTasks(), loadSettings()]);
+          await Promise.all([loadOverview(), loadRecords(), loadTasks(), loadSettings(), loadQueueIfOpen()]);
           $("last-refresh").textContent = "更新于 " + new Date().toLocaleTimeString("zh-CN", { hour12: false });
         } catch (err) {
           notify("err", "刷新失败：" + err.message);
         } finally {
           $("btn-refresh").disabled = false;
         }
+      }
+
+      async function loadSites() {
+        const qs = state.showTests ? "?include_test_targets=true" : "";
+        const list = await fetchJson("/api/sites" + qs);
+        state.sites = Array.isArray(list) ? list : [];
+        return state.sites;
+      }
+      async function ensureSitesLoaded() {
+        if (state.sites.length) return state.sites;
+        return loadSites();
+      }
+
+      function renderPools() {
+        const poolCounts = new Map();
+        for (const s of state.allSites || []) {
+          const p = s.pool || "default";
+          if (p === "test_targets" && !state.showTests) continue;
+          poolCounts.set(p, (poolCounts.get(p) || 0) + 1);
+        }
+        if (state.poolFilter && !poolCounts.has(state.poolFilter)) state.poolFilter = "";
+        const entries = [["", (state.allSites || []).filter((s) => state.showTests || (s.pool || "default") !== "test_targets").length]];
+        for (const p of Array.from(poolCounts.keys()).sort()) entries.push([p, poolCounts.get(p)]);
+        $("pool-pills").innerHTML = entries.map(([pool, count]) =>
+          `<button class="pill ${state.poolFilter === pool ? "active" : ""}" type="button" data-pool="${esc(pool)}">${esc(poolLabel(pool))}<span class="pill-count">${esc(count)}</span></button>`
+        ).join("");
+        $("pool-pills").querySelectorAll(".pill").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.poolFilter = btn.getAttribute("data-pool") || "";
+            renderPools();
+            renderSites(state.healthBySite);
+          });
+        });
       }
 
       async function loadOverview() {
@@ -611,10 +822,11 @@
             <div class="progress"><div class="progress-fill ${barCls}" style="width:${pct}%"></div></div>
           </div>`;
 
-        // Merge overview health into site cards if sites list already loaded; also refresh health cells.
         const healthBySite = {};
         for (const item of (data.sites || [])) healthBySite[item.site_id] = item.health;
-        if (!state.sites.length) state.sites = data.sites || [];
+        state.healthBySite = healthBySite;
+        state.allSites = data.sites || [];
+        renderPools();
         renderSites(healthBySite);
 
         const counts = data.task_counts || {};
@@ -686,13 +898,74 @@
         return '<span class="badge badge-neutral">' + esc(st || "未运行") + "</span>";
       }
 
+      function supportsLimit(site) {
+        return !!site && (site.archetype === "document" || (site.actions || []).includes("crawl"));
+      }
+      function getSiteById(siteId) {
+        return state.sites.find((s) => s.site_id === siteId) || (state.allSites || []).find((s) => s.site_id === siteId);
+      }
+      function getSelectedAction(siteId) {
+        const sel = $("act-" + CSS.escape(siteId));
+        return sel ? sel.value : null;
+      }
+      function readLimitInput(site, siteId) {
+        const input = $("limit-" + CSS.escape(siteId));
+        if (!supportsLimit(site)) return { ok: true, value: null };
+        const raw = input ? input.value.trim() : "5";
+        const num = Number(raw);
+        if (!Number.isInteger(num) || num < 1 || num > 200) {
+          return { ok: false, error: "limit 必须是 1~200 的整数。" };
+        }
+        return { ok: true, value: num };
+      }
+      function buildCommands(site, action, limit) {
+        const worker = (site.action_workers && site.action_workers[action]) || site.export_entry_worker || "watch";
+        let enqueue = `ygg enqueue ${site.site_id} --worker ${worker} --action ${action}`;
+        if (limit != null) enqueue += ` --payload-json '{"limit": ${limit}}'`;
+        const run = `ygg run --worker ${worker} --site ${site.site_id} --max-tasks 1000`;
+        return `${enqueue}\n${run}`;
+      }
+      function refreshCmdRow(siteId) {
+        const site = getSiteById(siteId);
+        const pre = $("cmd-pre-" + CSS.escape(siteId));
+        if (!site || !pre) return;
+        const action = getSelectedAction(siteId) || site.default_action;
+        const lr = readLimitInput(site, siteId);
+        const limit = lr.ok ? lr.value : null;
+        pre.textContent = buildCommands(site, action, limit);
+      }
+      async function handleCopyCommand(siteId) {
+        const site = getSiteById(siteId);
+        if (!site) return;
+        const action = getSelectedAction(siteId) || site.default_action;
+        const lr = readLimitInput(site, siteId);
+        if (!lr.ok) { notify("err", lr.error); return; }
+        const cmd = buildCommands(site, action, lr.value);
+        const row = $("cmd-row-" + CSS.escape(siteId));
+        const pre = $("cmd-pre-" + CSS.escape(siteId));
+        if (row) row.hidden = false;
+        if (pre) pre.textContent = cmd;
+        const copied = await copyText(cmd);
+        if (copied) {
+          notify("ok", `已复制 ${siteId}/${action} 的 CLI 命令，可直接粘贴到终端执行。`);
+        } else if (pre) {
+          const range = document.createRange();
+          range.selectNodeContents(pre);
+          const selection = window.getSelection();
+          selection.removeAllRanges();
+          selection.addRange(range);
+          notify("warn", "浏览器未允许自动写入剪贴板，已展开并选中命令文本，请手动复制。");
+        }
+      }
+
       function renderSites(healthBySite) {
         const tbody = $("sites-tbody");
-        if (!state.sites.length) {
-          tbody.innerHTML = '<tr><td colspan="7" class="empty">未发现合法站点插件</td></tr>';
+        const visible = state.sites.filter((s) => !state.poolFilter || (s.pool || "default") === state.poolFilter);
+        if (!visible.length) {
+          tbody.innerHTML = '<tr><td colspan="8" class="empty">当前业务池下没有可见站点（可切换业务池，或勾选「显示测试站点」）</td></tr>';
           return;
         }
-        tbody.innerHTML = state.sites.map((s) => {
+        tbody.innerHTML = visible.map((s) => {
           const h = (healthBySite && healthBySite[s.site_id]) || s.health || {};
           const opts = (s.actions || []).map((a) =>
             `<option value="${esc(a)}" ${a === s.default_action ? "selected" : ""}>${esc(a)}</option>`
@@ -700,14 +973,36 @@
           const healthHtml = h.tasks
             ? `${statusBadge(h.last_status)} <span class="muted">异常 ${esc(h.failed || 0)} · ${fmtTime(h.last_updated_at)}</span>`
             : '<span class="muted">暂无近期任务</span>';
+          const runState = state.runs[s.site_id];
+          const running = !!(runState && runState.running);
+          const runBtn = running
+            ? '<button class="btn btn-sm btn-primary btn-run" type="button" disabled data-site="' + esc(s.site_id) + '"><span class="spin"></span> 运行中…</button>'
+            : '<button class="btn btn-sm btn-primary btn-run" type="button" data-site="' + esc(s.site_id) + '">运行</button>';
+          const limitHtml = supportsLimit(s)
+            ? `<span class="limit-label">limit</span><input type="number" class="limit-input" id="limit-${esc(s.site_id)}" min="1" max="200" step="1" value="5" title="本次最多抓取数量（1~200）" />`
+            : "";
           return `<tr>
-            <td><strong>${esc(s.site_id)}</strong><div class="muted">${esc(s.name || "")}</div></td>
-            <td><span class="badge badge-neutral">${esc(s.mode)}</span></td>
+            <td><strong>${esc(s.site_id)}</strong><div class="muted">${esc(s.name || "")} · ${esc(s.mode)}</div></td>
+            <td>${poolBadge(s.pool)}</td>
+            <td>${archetypeBadge(s.archetype)}</td>
             <td>${proxyBadge(s.proxy_mode)}</td>
             <td class="mono">${esc(s.requests_per_minute)} rpm</td>
             <td>${healthHtml}</td>
             <td><select id="act-${esc(s.site_id)}" data-site="${esc(s.site_id)}" class="action-select">${opts}</select></td>
-            <td><button class="btn btn-sm btn-primary btn-test" type="button" data-site="${esc(s.site_id)}">体检</button></td>
+            <td><div class="action-cell">
+              ${runBtn}${limitHtml}
+              <button class="btn btn-sm btn-test" type="button" data-site="${esc(s.site_id)}">体检</button>
+              <button class="btn btn-sm btn-copy" type="button" data-site="${esc(s.site_id)}">复制命令</button>
+            </div></td>
+          </tr>
+          <tr class="cmd-row" id="cmd-row-${esc(s.site_id)}" hidden>
+            <td colspan="8">
+              <pre class="cmd-pre" id="cmd-pre-${esc(s.site_id)}"></pre>
+              <div class="cmd-actions">
+                <button class="btn btn-sm btn-copy-inline" type="button" data-site="${esc(s.site_id)}">复制命令</button>
+                <span class="muted">标准 CLI 入队 + 按站点隔离执行命令（含当前 action 与 limit 参数）</span>
+              </div>
+            </td>
           </tr>`;
         }).join("");
 
@@ -718,13 +1013,97 @@
             runSiteTest(sid, sel ? sel.value : null);
           });
         });
+        tbody.querySelectorAll(".btn-run").forEach((btn) => {
+          btn.addEventListener("click", () => runSiteNow(btn.getAttribute("data-site")));
+        });
+        tbody.querySelectorAll(".btn-copy, .btn-copy-inline").forEach((btn) => {
+          btn.addEventListener("click", () => handleCopyCommand(btn.getAttribute("data-site")));
+        });
+        tbody.querySelectorAll(".action-select").forEach((sel) => {
+          sel.addEventListener("change", () => refreshCmdRow(sel.getAttribute("data-site")));
+        });
+        tbody.querySelectorAll(".limit-input").forEach((inp) => {
+          inp.addEventListener("input", () => {
+            const row = inp.closest("tr");
+            const sel = row ? row.querySelector(".action-select") : null;
+            if (sel) refreshCmdRow(sel.getAttribute("data-site"));
+          });
+        });
       }
 
-      async function ensureSitesLoaded() {
-        if (state.sites.length) return state.sites;
-        const list = await fetchJson("/api/sites");
-        state.sites = Array.isArray(list) ? list : [];
-        return state.sites;
+      function updateRunButtons() {
+        document.querySelectorAll(".btn-run").forEach((btn) => {
+          const sid = btn.getAttribute("data-site");
+          const st = state.runs[sid];
+          if (st && st.running) {
+            btn.disabled = true;
+            btn.innerHTML = '<span class="spin"></span> 运行中…';
+          } else {
+            btn.disabled = false;
+            btn.textContent = "运行";
+          }
+        });
+      }
+
+      async function runSiteNow(siteId) {
+        const site = getSiteById(siteId);
+        if (!site) return;
+        if (state.runs[siteId] && state.runs[siteId].running) {
+          notify("warn", `站点 ${siteId} 正在运行中，请勿重复触发。`);
+          return;
+        }
+        const action = getSelectedAction(siteId) || site.default_action;
+        const payload = { action };
+        const lr = readLimitInput(site, siteId);
+        if (!lr.ok) { notify("err", lr.error); return; }
+        if (lr.value != null) payload.limit = lr.value;
+        const btn = document.querySelector('.btn-run[data-site="' + CSS.escape(siteId) + '"]');
+        if (btn) { btn.disabled = true; btn.innerHTML = '<span class="spin"></span> 启动中…'; }
+        try {
+          const res = await postJson(`/api/sites/${encodeURIComponent(siteId)}/run`, payload);
+          if (res.started) {
+            state.runs[siteId] = { running: true, status: "running", message: res.message, action: res.action, limit: res.limit };
+            notify("ok", res.message || `已开始后台运行 ${siteId}。`);
+            updateRunButtons();
+            startRunPolling();
+          } else if (res.running) {
+            state.runs[siteId] = { running: true, status: "running", message: res.message };
+            notify("warn", res.message || "该站点正在运行中。");
+            updateRunButtons();
+            startRunPolling();
+          } else {
+            notify("err", res.message || "启动失败。");
+            updateRunButtons();
+          }
+        } catch (err) {
+          notify("err", "运行请求失败：" + err.message);
+          updateRunButtons();
+        }
+      }
+
+      function startRunPolling() {
+        if (state.runsTimer) return;
+        state.runsTimer = setInterval(() => { pollRuns().catch(() => {}); }, 1200);
+        pollRuns().catch(() => {});
+      }
+      async function pollRuns() {
+        const data = await fetchJson("/api/sites/runs");
+        const newRuns = data.runs || {};
+        const prevRuns = state.runs || {};
+        for (const sid of Object.keys(newRuns)) {
+          const prev = prevRuns[sid];
+          const cur = newRuns[sid];
+          if (prev && prev.running && cur && !cur.running) {
+            notify(cur.status === "ok" ? "ok" : "err", cur.message || `${sid} 运行结束。`);
+          }
+        }
+        state.runs = newRuns;
+        updateRunButtons();
+        const anyRunning = Object.values(newRuns).some((r) => r && r.running);
+        if (!anyRunning) {
+          if (state.runsTimer) { clearInterval(state.runsTimer); state.runsTimer = null; }
+          await refreshAll();
+        }
       }
 
       async function runSiteTest(siteId, action) {
@@ -801,23 +1180,9 @@
         selectEl.value = current && values.map(String).includes(current) ? current : "";
       }
 
-      async function loadRecords() {
-        const params = new URLSearchParams();
-        const sid = $("filter-site").value;
-        const board = $("filter-board").value;
-        const q = $("filter-q").value.trim();
-        const limit = $("filter-limit").value;
-        if (sid) params.set("site_id", sid);
-        if (board) params.set("board", board);
-        if (q) params.set("q", q);
-        params.set("limit", limit);
-        const data = await fetchJson("/api/records?" + params.toString());
-
-        mergeOptions($("filter-site"), data.sites || []);
-        mergeOptions($("filter-board"), data.boards || []);
-        $("records-count").textContent = `本次显示 ${data.count || 0} 条 · 只读浏览，不会改动任何数据`;
-
-        const rows = (data.records || []).map((r) => {
+      function renderSnapshots(thead, tbody, records) {
+        thead.innerHTML = "<tr><th>排名</th><th>标题 / 直达原网页</th><th>核心指标</th><th>标签</th><th>来源与时间</th></tr>";
+        const rows = records.map((r) => {
           const rankVal = r.rank != null ? r.rank : null;
           const rankHtml = rankVal != null
             ? `<span class="rank-pill ${Number(rankVal) <= 3 ? "rank-top" : ""}">${esc(rankVal)}</span>`
@@ -831,17 +1196,232 @@
             ? `${r.metric_name ? `<span class="muted">${esc(r.metric_name)}</span> ` : ""}<strong>${esc(r.metric_value)}</strong>`
             : '<span class="muted">—</span>';
           const tags = (r.tags || []).slice(0, 4).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
-          const summary = r.summary ? `<div class="clamp" title="${esc(r.summary)}">${esc(r.summary)}</div>` : '<span class="muted">—</span>';
           return `<tr>
             <td>${rankHtml}</td>
             <td>${titleHtml}<div class="muted mono">${esc(r.board || r.entity_key)}</div></td>
             <td class="mono">${metric}</td>
-            <td>${summary}</td>
             <td>${tags || '<span class="muted">—</span>'}</td>
             <td><div>${esc(r.site_id)}</div><div class="muted">${fmtTime(r.extracted_at)}</div></td>
           </tr>`;
         }).join("");
-        $("records-tbody").innerHTML = rows || '<tr><td colspan="6" class="empty">暂无匹配的记录（可换个筛选条件，或点上方「立即采集全部站点」抓一轮新数据）</td></tr>';
+        tbody.innerHTML = rows || '<tr><td colspan="5" class="empty">暂无匹配的榜单记录（可换个筛选条件，或点上方「立即采集全部站点」抓一轮新数据）</td></tr>';
+      }
+
+      function renderDocuments(thead, tbody, records) {
+        thead.innerHTML = "<tr><th>标题</th><th>领域</th><th>词数</th><th>发布日期</th><th>来源与时间</th></tr>";
+        const rows = records.map((r) => {
+          const link = safeUrl(r.url);
+          const titleText = r.title || r.entity_key || "（无标题）";
+          const titleHtml = link
+            ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(titleText)} ↗</a>`
+            : `<span>${esc(titleText)}</span>`;
+          return `<tr class="clickable-row" data-record-id="${esc(r.record_id)}" title="点击预览清洗后的正文 Markdown">
+            <td>${titleHtml}<div class="muted mono">${esc(r.entity_key)}</div></td>
+            <td><span class="badge badge-neutral">${esc(r.domain_tag || "—")}</span></td>
+            <td class="mono">${esc(r.word_count ?? "—")}</td>
+            <td class="mono">${esc(r.published_at || "—")}</td>
+            <td><div>${esc(r.site_id)}</div><div class="muted">${fmtTime(r.extracted_at)}</div></td>
+          </tr>`;
+        }).join("");
+        tbody.innerHTML = rows || '<tr><td colspan="5" class="empty">暂无匹配的长文记录（长文语料独立库请用 run_corpus.ps1 采集）</td></tr>';
+        tbody.querySelectorAll("a").forEach((a) => a.addEventListener("click", (e) => e.stopPropagation()));
+        tbody.querySelectorAll("tr[data-record-id]").forEach((tr) => {
+          tr.addEventListener("click", () => openRecordPreview(tr.getAttribute("data-record-id")));
+        });
+      }
+
+      function renderAssets(thead, tbody, records) {
+        thead.innerHTML = "<tr><th>标题</th><th>MIME 类型</th><th>大小</th><th>SHA-256 前 12 位</th><th>本地路径</th><th>提取文本</th></tr>";
+        const rows = records.map((r) => {
+          const link = safeUrl(r.url);
+          const titleText = r.title || r.entity_key || "（无标题）";
+          const titleHtml = link
+            ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(titleText)} ↗</a>`
+            : `<span>${esc(titleText)}</span>`;
+          const hasText = r.has_extracted_text
+            ? '<span class="badge badge-teal">有</span>'
+            : '<span class="badge badge-neutral">无</span>';
+          return `<tr>
+            <td>${titleHtml}<div class="muted mono">${esc(r.entity_key)}</div></td>
+            <td class="mono">${esc(r.mime_type || "—")}</td>
+            <td class="mono">${esc(fmtBytes(r.file_size))}</td>
+            <td class="mono">${esc(r.sha256_short || "—")}</td>
+            <td class="mono">${esc(r.local_path || "—")}</td>
+            <td>${hasText}</td>
+          </tr>`;
+        }).join("");
+        tbody.innerHTML = rows || '<tr><td colspan="6" class="empty">暂无匹配的资产记录</td></tr>';
+      }
+
+      function renderGeneric(thead, tbody, records) {
+        thead.innerHTML = "<tr><th>数据原形</th><th>标题</th><th>摘要 / 关键信息</th><th>标签</th><th>来源与时间</th></tr>";
+        const rows = records.map((r) => {
+          const link = safeUrl(r.url);
+          const titleText = r.title || r.entity_key || "（无标题）";
+          const titleHtml = link
+            ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(titleText)} ↗</a>`
+            : `<span>${esc(titleText)}</span>`;
+          const info = r.summary
+            ? `<div class="clamp" title="${esc(r.summary)}">${esc(r.summary)}</div>`
+            : `<span class="muted mono">${esc(r.schema_id || r.entity_key)}</span>`;
+          const tags = (r.tags || []).slice(0, 4).map((t) => `<span class="tag">${esc(t)}</span>`).join("");
+          return `<tr>
+            <td>${archetypeBadge(r.archetype)}</td>
+            <td>${titleHtml}<div class="muted mono">${esc(r.entity_key)}</div></td>
+            <td>${info}</td>
+            <td>${tags || '<span class="muted">—</span>'}</td>
+            <td><div>${esc(r.site_id)}</div><div class="muted">${fmtTime(r.extracted_at)}</div></td>
+          </tr>`;
+        }).join("");
+        tbody.innerHTML = rows || '<tr><td colspan="5" class="empty">暂无匹配的记录</td></tr>';
+      }
+
+      function renderRecords(records) {
+        const thead = $("records-thead");
+        const tbody = $("records-tbody");
+        const selectedArch = $("filter-archetype").value;
+        let mode = selectedArch;
+        if (!mode && records.length) {
+          const archSet = new Set(records.map((r) => r.archetype || "snapshot"));
+          mode = archSet.size === 1 ? Array.from(archSet)[0] : "generic";
+        }
+        if (!mode) mode = "snapshot";
+        if (mode === "document") renderDocuments(thead, tbody, records);
+        else if (mode === "asset") renderAssets(thead, tbody, records);
+        else if (mode === "snapshot") renderSnapshots(thead, tbody, records);
+        else renderGeneric(thead, tbody, records);
+      }
+
+      async function openRecordPreview(recordId) {
+        $("record-drawer-title").textContent = "入库记录预览";
+        $("record-drawer-sub").textContent = "record_id：" + recordId;
+        $("record-drawer-body").innerHTML = '<div class="loading-block"><div class="spin"></div><div>正在加载清洗后内容，请稍候…</div></div>';
+        $("record-backdrop").classList.add("open");
+        $("record-drawer").classList.add("open");
+        try {
+          const r = await fetchJson(`/api/records/${encodeURIComponent(recordId)}`);
+          renderRecordDetail(r);
+        } catch (err) {
+          $("record-drawer-body").innerHTML = `<div class="error-box">加载记录详情失败：${esc(err.message)}</div>`;
+        }
+      }
+      function closeRecordDrawer() {
+        $("record-backdrop").classList.remove("open");
+        $("record-drawer").classList.remove("open");
+      }
+      function renderRecordDetail(r) {
+        const title = r.title || r.entity_key || "（无标题）";
+        $("record-drawer-title").textContent = title;
+        $("record-drawer-sub").textContent = `${r.site_id || "—"} · ${archetypeLabel(r.archetype)} · ${r.pool || "default"}`;
+        const link = safeUrl(r.url);
+        const linkHtml = link
+          ? `<div style="margin-bottom:12px;"><a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${esc(link)} ↗</a></div>`
+          : "";
+        const kv = [
+          ["业务池", r.pool || "—"],
+          ["数据原形", archetypeLabel(r.archetype)],
+          ["领域标签", r.domain_tag || "—"],
+          ["词数", r.word_count != null ? r.word_count : "—"],
+          ["发布日期", r.published_at || "—"],
+          ["作者", r.author || "—"],
+          ["抓取时间", fmtTime(r.extracted_at)],
+          ["实体键", r.entity_key || "—"],
+        ].map(([k, v]) => `<div class="kv"><div class="kv-k">${esc(k)}</div><div class="kv-v" style="font-size:13px;">${esc(v)}</div></div>`).join("");
+        let bodyHtml = linkHtml + `<div class="kv-grid">${kv}</div>`;
+        if (typeof r.content_markdown === "string" && r.content_markdown.length) {
+          bodyHtml += `<div style="margin:6px 0 8px;"><strong style="font-size:13px;">清洗后正文 Markdown（${r.content_markdown.length} 字符）</strong></div>` +
+            `<pre class="md-preview">${esc(r.content_markdown)}</pre>`;
+        } else if (r.data && typeof r.data === "object") {
+          bodyHtml += `<div style="margin:6px 0 8px;"><strong style="font-size:13px;">记录数据字段（JSON）</strong></div>` +
+            `<pre class="md-preview">${esc(JSON.stringify(r.data, null, 2))}</pre>`;
+        }
+        $("record-drawer-body").innerHTML = bodyHtml;
+      }
+
+      async function loadRecords() {
+        const params = new URLSearchParams();
+        const sid = $("filter-site").value;
+        const board = $("filter-board").value;
+        const pool = $("filter-pool").value;
+        const archetype = $("filter-archetype").value;
+        const q = $("filter-q").value.trim();
+        const limit = $("filter-limit").value;
+        if (sid) params.set("site_id", sid);
+        if (board) params.set("board", board);
+        if (pool) params.set("pool", pool);
+        if (archetype) params.set("archetype", archetype);
+        if (q) params.set("q", q);
+        params.set("limit", limit);
+        const data = await fetchJson("/api/records?" + params.toString());
+
+        mergeOptions($("filter-site"), data.sites || []);
+        mergeOptions($("filter-board"), data.boards || []);
+        mergeOptions($("filter-pool"), data.pools || [], poolLabel);
+        mergeOptions($("filter-archetype"), data.archetypes || [], archetypeLabel);
+        $("records-count").textContent = `本次显示 ${data.count || 0} 条 · 只读浏览，不会改动任何数据`;
+        renderRecords(data.records || []);
+      }
+
+      async function loadQueueIfOpen() {
+        if ($("queue-panel").hidden) return;
+        await loadQueueGroups();
+      }
+      async function loadQueueGroups() {
+        const data = await fetchJson("/api/tasks/queue");
+        const groups = data.groups || [];
+        if (!groups.length) {
+          $("queue-groups").innerHTML = '<div class="card card-pad muted">当前没有排队中的 pending 任务。</div>';
+          return;
+        }
+        const rows = groups.map((g) => `<tr>
+          <td><strong>${esc(g.site_id)}</strong></td>
+          <td><span class="badge badge-neutral">${esc(g.worker_type)}</span></td>
+          <td class="mono">${esc(g.action)}</td>
+          <td><strong>${esc(g.count)}</strong></td>
+          <td><button class="btn btn-sm btn-purge-preview" type="button" data-site="${esc(g.site_id)}" data-worker="${esc(g.worker_type)}" data-action="${esc(g.action)}">预览清理</button></td>
+        </tr>`).join("");
+        $("queue-groups").innerHTML = `<div class="queue-table-wrap"><table>
+          <thead><tr><th>站点</th><th>Worker</th><th>动作</th><th>pending 计数</th><th>受控清理</th></tr></thead>
+          <tbody>${rows}</tbody></table></div>`;
+        $("queue-groups").querySelectorAll(".btn-purge-preview").forEach((btn) => {
+          btn.addEventListener("click", () => previewPurge({
+            site_id: btn.getAttribute("data-site"),
+            worker_type: btn.getAttribute("data-worker"),
+            action: btn.getAttribute("data-action"),
+          }));
+        });
+      }
+      async function previewPurge(filters) {
+        try {
+          const res = await postJson("/api/tasks/purge", { ...filters, dry_run: true });
+          state.purgeFilters = filters;
+          state.purgeTotal = Number(res.total || 0);
+          const box = $("queue-purge-result");
+          if (!res.total) {
+            box.innerHTML = `<div class="notice ok">${esc(res.message || "当前筛选下没有可清理的 pending 任务。")}</div>`;
+            return;
+          }
+          box.innerHTML = `<div class="notice warn"><div><strong>${esc(res.message || "")}</strong>
+            <div class="muted" style="margin-top:4px;">确认后将只删除匹配的 pending 任务，不影响执行中 / 已完成记录。</div>
+            <div style="margin-top:8px;"><button class="btn btn-sm btn-primary" id="btn-purge-apply" type="button">确认执行清理（${esc(res.total)} 条）</button></div></div></div>`;
+          $("btn-purge-apply").addEventListener("click", confirmPurge);
+        } catch (err) {
+          notify("err", "队列预览失败：" + err.message);
+        }
+      }
+      async function confirmPurge() {
+        if (!state.purgeFilters) return;
+        if (!window.confirm(`确认清理 ${state.purgeTotal} 条 pending 任务？\n\n此操作不可撤销，只删除匹配的 pending 队列。`)) return;
+        try {
+          const res = await postJson("/api/tasks/purge", { ...state.purgeFilters, dry_run: false });
+          state.purgeFilters = null;
+          $("queue-purge-result").innerHTML = `<div class="notice ok">${esc(res.message || "清理完成。")}</div>`;
+          notify("ok", res.message || "pending 队列清理完成。");
+          await refreshAll();
+          await loadQueueGroups();
+        } catch (err) {
+          notify("err", "清理失败：" + err.message);
+        }
       }
 
       function taskRowHtml(t) {
@@ -914,6 +1494,29 @@
 
       // Wire events
       $("btn-refresh").addEventListener("click", refreshAll);
+      $("chk-show-tests").addEventListener("change", async () => {
+        state.showTests = $("chk-show-tests").checked;
+        try {
+          await loadSites();
+          renderPools();
+          renderSites(state.healthBySite);
+        } catch (err) {
+          notify("err", "站点清单加载失败：" + err.message);
+        }
+      });
+      $("btn-toggle-queue").addEventListener("click", async () => {
+        const panel = $("queue-panel");
+        if (panel.hidden) {
+          panel.hidden = false;
+          $("btn-toggle-queue").textContent = "收起排队分布 ▴";
+          try { await loadQueueGroups(); } catch (err) { notify("err", "排队分布加载失败：" + err.message); }
+        } else {
+          panel.hidden = true;
+          $("btn-toggle-queue").textContent = "查看排队分布 ▾";
+        }
+      });
+      $("btn-purge-all-preview").addEventListener("click", () => previewPurge({}));
+
       $("chk-auto-collect").addEventListener("change", () => {
         const on = $("chk-auto-collect").checked;
         updateAutoSettings(
@@ -956,6 +1559,8 @@
           : "已关闭「先看效果」：接下来点击清理或归档会真正执行（执行前仍会弹窗确认）。");
       });
 
+      $("filter-pool").addEventListener("change", loadRecords);
+      $("filter-archetype").addEventListener("change", loadRecords);
       $("filter-site").addEventListener("change", loadRecords);
       $("filter-board").addEventListener("change", loadRecords);
       $("filter-limit").addEventListener("change", loadRecords);
@@ -964,11 +1569,18 @@
         state.recordsTimer = setTimeout(loadRecords, 240);
       });
       $("btn-records-reset").addEventListener("click", () => {
+        $("filter-pool").value = "";
+        $("filter-archetype").value = "";
         $("filter-site").value = "";
         $("filter-board").value = "";
         $("filter-q").value = "";
-        $("filter-limit").value = "50";
+        $("filter-limit").value = "15";
         loadRecords();
+      });
+      $("btn-records-collapse").addEventListener("click", () => {
+        state.recordsCollapsed = !state.recordsCollapsed;
+        $("records-scroll").style.display = state.recordsCollapsed ? "none" : "";
+        $("btn-records-collapse").textContent = state.recordsCollapsed ? "展开表格" : "折叠表格";
       });
       $("filter-task-status").addEventListener("change", loadTasks);
 
@@ -982,9 +1594,12 @@
 
       $("drawer-close").addEventListener("click", closeDrawer);
       $("drawer-backdrop").addEventListener("click", closeDrawer);
+      $("record-drawer-close").addEventListener("click", closeRecordDrawer);
+      $("record-backdrop").addEventListener("click", closeRecordDrawer);
       document.addEventListener("keydown", (e) => {
         if (e.key !== "Escape") return;
         if ($("help-backdrop").classList.contains("open")) closeHelp();
+        else if ($("record-drawer").classList.contains("open")) closeRecordDrawer();
         else closeDrawer();
       });
 

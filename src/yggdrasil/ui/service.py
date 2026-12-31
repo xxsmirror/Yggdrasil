@@ -13,13 +13,17 @@ import os
 import sqlite3
 import threading
 import time
+import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.contracts.archetype import TEST_TARGET_POOL, resolve_pool
+from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import load_manifest
 from yggdrasil.runtime.runner import run_worker_pool
 from yggdrasil.runtime.scheduler import tick as scheduler_tick
-from yggdrasil.runtime.site_test import run_site_test
+from yggdrasil.runtime.site_test import resolve_action_target, run_site_test
 from yggdrasil.storage.gc import collect_storage_stats, format_bytes, run_storage_gc
 from yggdrasil.storage.lock import MaintenanceLockError
 from yggdrasil.storage.policy import StoragePolicy
@@ -42,6 +46,9 @@ _ERROR_TASK_STATUSES = frozenset({"retry_wait", "dead_letter"})
 
 # Module-level guard preventing concurrent full-site collection runs.
 _COLLECT_LOCK = threading.Lock()
+# Per-site background run guard + last-run status (prevents duplicate clicks).
+_SITE_RUNS_LOCK = threading.Lock()
+_SITE_RUNS: dict[str, dict[str, Any]] = {}
 
 
 def _connect_readonly(db_path: Path) -> sqlite3.Connection:
@@ -84,6 +91,10 @@ def _extract_fields(data: dict[str, Any], entity_key: str, extracted_at: str) ->
     if url is None:
         url = data.get("source_url")
     summary = data.get("summary")
+    content_markdown = data.get("content_markdown")
+    extracted_text = data.get("extracted_text")
+    sha256 = data.get("sha256")
+    section_path = data.get("section_path")
     return {
         "entity_key": entity_key,
         "board": data.get("board"),
@@ -95,11 +106,29 @@ def _extract_fields(data: dict[str, Any], entity_key: str, extracted_at: str) ->
         "summary": summary,
         "tags": norm_tags,
         "extracted_at": extracted_at,
+        "domain_tag": data.get("domain_tag"),
+        "word_count": data.get("word_count"),
+        "published_at": data.get("published_at"),
+        "author": data.get("author"),
+        "section_path": section_path if isinstance(section_path, list) else [],
+        "mime_type": data.get("mime_type"),
+        "file_size": data.get("file_size"),
+        "sha256": sha256,
+        "sha256_short": str(sha256)[:12] if sha256 else None,
+        "local_path": data.get("local_path"),
+        "has_extracted_text": bool(extracted_text),
+        "content_chars": len(content_markdown) if isinstance(content_markdown, str) else None,
     }
 
 
-def list_sites(sites_dir: str | Path) -> list[dict[str, Any]]:
-    """Return manifest summaries for all valid non-underscore site plugins."""
+def list_sites(
+    sites_dir: str | Path, *, include_test_targets: bool = False
+) -> list[dict[str, Any]]:
+    """Return manifest summaries for all valid non-underscore site plugins.
+
+    ``pool == "test_targets"`` sites (``target_*`` acceptance ranges) are hidden
+    by default so the console stays focused on real business pools.
+    """
     root = Path(sites_dir)
     out: list[dict[str, Any]] = []
     if not root.is_dir():
@@ -113,21 +142,37 @@ def list_sites(sites_dir: str | Path) -> list[dict[str, Any]]:
             m = load_manifest(root, entry.name)
         except Exception:  # noqa: BLE001 - skip invalid plugins without failing UI
             continue
+        effective_pool = m.pool
+        if effective_pool == "default" and m.site_id.startswith("target_"):
+            effective_pool = resolve_pool(site_id=m.site_id)
+        if effective_pool == TEST_TARGET_POOL and not include_test_targets:
+            continue
         actions: list[str] = []
+        action_workers: dict[str, str] = {}
+        action_urls: dict[str, str] = {}
         for s in m.schedules:
             if s.action not in actions:
                 actions.append(s.action)
+            action_workers.setdefault(s.action, s.worker)
+            if s.target_url:
+                action_urls.setdefault(s.action, s.target_url)
         if not actions and m.export.entry_action not in actions:
             actions.append(m.export.entry_action)
         default_action = m.schedules[0].action if m.schedules else m.export.entry_action
         if default_action not in actions:
             actions.insert(0, default_action)
+        entry_worker = m.export.entry_worker or (m.workers[0] if m.workers else "watch")
+        for action in actions:
+            action_workers.setdefault(action, entry_worker)
         out.append(
             {
                 "site_id": m.site_id,
                 "name": m.name,
                 "mode": m.mode,
                 "proxy_mode": m.proxy_mode,
+                "pool": effective_pool,
+                "archetype": m.archetype_for(),
+                "fetch_details": m.fetch_details,
                 "requests_per_minute": m.rate_limit.requests_per_minute,
                 "max_concurrency": m.rate_limit.max_concurrency,
                 "workers": list(m.workers),
@@ -141,7 +186,10 @@ def list_sites(sites_dir: str | Path) -> list[dict[str, Any]]:
                     for s in m.schedules
                 ],
                 "actions": actions,
+                "action_workers": action_workers,
+                "action_urls": action_urls,
                 "default_action": default_action,
+                "export_entry_worker": entry_worker,
             }
         )
     return out
@@ -205,25 +253,65 @@ def test_site(
     }
 
 
+_POOL_FALLBACK_SQL = (
+    "CASE WHEN site_id LIKE 'target_%' THEN 'test_targets' "
+    "WHEN schema_id IN ('ranking.item','ranking.intraday','metric.tick') THEN 'daily_ranks' "
+    "WHEN schema_id IN ('article.item','comment.item') THEN 'corpus' "
+    "ELSE 'default' END"
+)
+_ARCHETYPE_FALLBACK_SQL = (
+    "CASE WHEN schema_id IN ('article.item','comment.item') THEN 'document' "
+    "WHEN schema_id = 'media.file' THEN 'asset' ELSE 'snapshot' END"
+)
+
+
+def _records_columns(conn: sqlite3.Connection) -> set[str]:
+    rows = conn.execute("PRAGMA table_info(records);").fetchall()
+    return {str(r["name"]) for r in rows}
+
+
+def _record_select_exprs(columns: set[str]) -> tuple[str, str]:
+    pool_expr = "pool" if "pool" in columns else _POOL_FALLBACK_SQL
+    archetype_expr = "archetype" if "archetype" in columns else _ARCHETYPE_FALLBACK_SQL
+    return pool_expr, archetype_expr
+
+
 def query_records(
     data_dir: str | Path,
     *,
     site_id: str | None = None,
     board: str | None = None,
+    pool: str | None = None,
+    archetype: str | None = None,
     q: str | None = None,
-    limit: int = 50,
+    limit: int = 15,
 ) -> dict[str, Any]:
-    """Read latest hot-store records with optional site/board/keyword filters."""
+    """Read hot-store records with site/board/pool/archetype/keyword filters.
+
+    ``snapshot`` rows (leaderboards) are ordered by newest batch first and
+    ``rank`` ascending (missing ranks last); other archetypes stay ordered by
+    ingestion time descending.
+    """
     limit = max(1, min(int(limit), 500))
+    empty = {
+        "records": [],
+        "count": 0,
+        "sites": [],
+        "boards": [],
+        "pools": [],
+        "archetypes": [],
+    }
     root = Path(data_dir)
     db_path = _find_db(root, "records.db")
     if db_path is None:
-        return {"records": [], "count": 0, "sites": [], "boards": []}
+        return empty
 
     conn = _connect_readonly(db_path)
     try:
         if not _has_table(conn, "records"):
-            return {"records": [], "count": 0, "sites": [], "boards": []}
+            return empty
+        columns = _records_columns(conn)
+        pool_expr, archetype_expr = _record_select_exprs(columns)
         sites = [
             str(r[0])
             for r in conn.execute(
@@ -238,6 +326,20 @@ def query_records(
                 "AND json_extract(data, '$.board') != '' ORDER BY 1;"
             ).fetchall()
         ]
+        pools = [
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT DISTINCT p FROM (SELECT {pool_expr} AS p FROM records) "
+                "WHERE p IS NOT NULL AND p != '' ORDER BY 1;"
+            ).fetchall()
+        ]
+        archetypes = [
+            str(r[0])
+            for r in conn.execute(
+                f"SELECT DISTINCT a FROM (SELECT {archetype_expr} AS a FROM records) "
+                "WHERE a IS NOT NULL AND a != '' ORDER BY 1;"
+            ).fetchall()
+        ]
 
         clauses: list[str] = []
         params: list[Any] = []
@@ -247,6 +349,12 @@ def query_records(
         if board:
             clauses.append("json_extract(data, '$.board') = ?")
             params.append(board)
+        if pool:
+            clauses.append(f"{pool_expr} = ?")
+            params.append(pool)
+        if archetype:
+            clauses.append(f"{archetype_expr} = ?")
+            params.append(archetype)
         if q and q.strip():
             like = f"%{q.strip()}%"
             clauses.append(
@@ -257,8 +365,17 @@ def query_records(
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
         params.append(limit)
         rows = conn.execute(
-            "SELECT site_id, entity_key, data, extracted_at FROM records"
-            f"{where} ORDER BY extracted_at DESC, record_id DESC LIMIT ?;",
+            "SELECT record_id, site_id, entity_key, data, extracted_at, schema_id, "
+            f"{pool_expr} AS pool, {archetype_expr} AS archetype FROM records"
+            f"{where} ORDER BY extracted_at DESC, "
+            "CASE WHEN archetype = 'snapshot' THEN site_id ELSE '' END ASC, "
+            "CASE WHEN archetype = 'snapshot' "
+            "THEN COALESCE(json_extract(data, '$.board'), '') ELSE '' END ASC, "
+            "CASE WHEN archetype = 'snapshot' "
+            "AND json_extract(data, '$.rank') IS NULL THEN 1 ELSE 0 END ASC, "
+            "CASE WHEN archetype = 'snapshot' "
+            "THEN CAST(json_extract(data, '$.rank') AS INTEGER) ELSE 0 END ASC, "
+            "record_id DESC LIMIT ?;",
             tuple(params),
         ).fetchall()
     finally:
@@ -273,9 +390,58 @@ def query_records(
         if not isinstance(payload, dict):
             payload = {}
         item = _extract_fields(payload, str(row["entity_key"]), str(row["extracted_at"]))
+        item["record_id"] = str(row["record_id"])
         item["site_id"] = str(row["site_id"])
+        item["schema_id"] = str(row["schema_id"])
+        item["pool"] = str(row["pool"])
+        item["archetype"] = str(row["archetype"])
         items.append(item)
-    return {"records": items, "count": len(items), "sites": sites, "boards": boards}
+    return {
+        "records": items,
+        "count": len(items),
+        "sites": sites,
+        "boards": boards,
+        "pools": pools,
+        "archetypes": archetypes,
+    }
+
+
+def get_record_detail(data_dir: str | Path, record_id: str) -> dict[str, Any] | None:
+    """Read one full record (including cleaned markdown) by ``record_id``."""
+    db_path = _find_db(Path(data_dir), "records.db")
+    if db_path is None:
+        return None
+    conn = _connect_readonly(db_path)
+    try:
+        if not _has_table(conn, "records"):
+            return None
+        columns = _records_columns(conn)
+        pool_expr, archetype_expr = _record_select_exprs(columns)
+        row = conn.execute(
+            "SELECT record_id, site_id, entity_key, data, extracted_at, schema_id, "
+            f"{pool_expr} AS pool, {archetype_expr} AS archetype FROM records "
+            "WHERE record_id = ? LIMIT 1;",
+            (record_id,),
+        ).fetchone()
+    finally:
+        conn.close()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["data"])
+    except (TypeError, ValueError):
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    item = _extract_fields(payload, str(row["entity_key"]), str(row["extracted_at"]))
+    item["record_id"] = str(row["record_id"])
+    item["site_id"] = str(row["site_id"])
+    item["schema_id"] = str(row["schema_id"])
+    item["pool"] = str(row["pool"])
+    item["archetype"] = str(row["archetype"])
+    item["data"] = payload
+    item["content_markdown"] = payload.get("content_markdown")
+    return item
 
 
 def query_tasks(
@@ -310,6 +476,269 @@ def query_tasks(
         conn.close()
     tasks = [dict(r) for r in rows]
     return {"tasks": tasks, "count": len(tasks)}
+
+
+def _update_site_run(site_id: str, **updates: Any) -> None:
+    with _SITE_RUNS_LOCK:
+        current = _SITE_RUNS.get(site_id)
+        if current is not None:
+            current.update(updates)
+
+
+def _site_run_worker(
+    site_id: str,
+    action: str,
+    worker_type: str,
+    target_url: str | None,
+    params: dict[str, Any],
+    sites_dir: Path,
+    data_dir: Path,
+) -> None:
+    """Background single-site collection: safe enqueue + site-isolated worker pool."""
+    t0 = time.perf_counter()
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(UTC)
+        task_id = uuid.uuid4().hex
+        task = Task(
+            task_id=task_id,
+            site_id=site_id,
+            worker_type=worker_type,  # type: ignore[arg-type]
+            action=action,
+            target_url=target_url,
+            params=dict(params),
+            idempotency_key=f"ui-run:{site_id}:{action}:{task_id}",
+            priority=10,
+            next_run_at=now,
+            created_at=now,
+            updated_at=now,
+        )
+        store = TaskStore(data_dir / "tasks.db")
+        try:
+            store.enqueue(task, now=now)
+        finally:
+            store.close()
+
+        had_env = "YGG_ARTIFACT_COMPRESS" in os.environ
+        prev_env = os.environ.get("YGG_ARTIFACT_COMPRESS")
+        os.environ.setdefault("YGG_ARTIFACT_COMPRESS", "1")
+        try:
+            pool = run_worker_pool(
+                worker_type,
+                data_dir,
+                sites_dir,
+                concurrency=1,
+                max_tasks=1000,
+                site_id=site_id,
+            )
+        finally:
+            if had_env and prev_env is not None:
+                os.environ["YGG_ARTIFACT_COMPRESS"] = prev_env
+            else:
+                os.environ.pop("YGG_ARTIFACT_COMPRESS", None)
+
+        elapsed = time.perf_counter() - t0
+        ok = pool.failed == 0
+        message = (
+            f"{site_id}/{action} 运行完成：处理 {pool.processed} 条"
+            f"（成功 {pool.succeeded}，失败 {pool.failed}），耗时 {elapsed:.1f}s。"
+        )
+        _update_site_run(
+            site_id,
+            running=False,
+            status="ok" if ok else "failed",
+            finished_at=datetime.now(UTC).isoformat(),
+            processed=pool.processed,
+            succeeded=pool.succeeded,
+            failed=pool.failed,
+            message=message,
+            error=None if ok else message,
+        )
+    except Exception as exc:  # noqa: BLE001 - surfaced in run state / UI banner
+        raw = f"{type(exc).__name__}: {exc}"
+        _update_site_run(
+            site_id,
+            running=False,
+            status="failed",
+            finished_at=datetime.now(UTC).isoformat(),
+            message=f"{site_id}/{action} 运行失败：{raw}",
+            error=raw,
+        )
+
+
+def start_site_run(
+    site_id: str,
+    action: str | None = None,
+    limit: int | None = None,
+    *,
+    sites_dir: str | Path = "sites",
+    data_dir: str | Path = ".ygg_data",
+) -> dict[str, Any]:
+    """Start one real single-site collection in a background thread (non-blocking)."""
+    if limit is not None:
+        try:
+            limit_val = int(limit)
+        except (TypeError, ValueError):
+            return {"ok": False, "started": False, "message": "limit 必须是 1~200 的整数。"}
+        if limit_val < 1 or limit_val > 200:
+            return {"ok": False, "started": False, "message": "limit 必须在 1~200 之间。"}
+        limit = limit_val
+    try:
+        manifest = load_manifest(Path(sites_dir), site_id)
+    except Exception as exc:  # noqa: BLE001 - invalid site reported to UI
+        return {"ok": False, "started": False, "message": f"站点不存在或 manifest 无效：{exc}"}
+    resolved_action, resolved_url, params, worker_type = resolve_action_target(
+        manifest, action=action
+    )
+    if limit is not None:
+        params["limit"] = limit
+    now = datetime.now(UTC)
+    with _SITE_RUNS_LOCK:
+        current = _SITE_RUNS.get(site_id)
+        if current and current.get("running"):
+            return {
+                "ok": False,
+                "started": False,
+                "running": True,
+                "site_id": site_id,
+                "message": f"站点 {site_id} 正在运行中，请勿重复触发。",
+            }
+        _SITE_RUNS[site_id] = {
+            "running": True,
+            "status": "running",
+            "site_id": site_id,
+            "action": resolved_action,
+            "worker_type": worker_type,
+            "limit": limit,
+            "started_at": now.isoformat(),
+            "finished_at": None,
+            "processed": 0,
+            "succeeded": 0,
+            "failed": 0,
+            "message": f"已开始后台运行 {site_id}（{resolved_action}）…",
+            "error": None,
+        }
+    thread = threading.Thread(
+        target=_site_run_worker,
+        args=(
+            site_id,
+            resolved_action,
+            worker_type,
+            resolved_url,
+            dict(params),
+            Path(sites_dir),
+            Path(data_dir),
+        ),
+        name=f"ygg-ui-run-{site_id}",
+        daemon=True,
+    )
+    thread.start()
+    return {
+        "ok": True,
+        "started": True,
+        "running": True,
+        "site_id": site_id,
+        "action": resolved_action,
+        "worker_type": worker_type,
+        "limit": limit,
+        "params": dict(params),
+        "message": f"已开始后台运行 {site_id}（{resolved_action}），采集完成后自动刷新。",
+    }
+
+
+def get_site_run_states() -> dict[str, dict[str, Any]]:
+    """Return a snapshot copy of per-site background run states."""
+    with _SITE_RUNS_LOCK:
+        return {sid: dict(state) for sid, state in _SITE_RUNS.items()}
+
+
+def queue_pending_groups(data_dir: str | Path) -> dict[str, Any]:
+    """Read-only grouped counts of pending tasks by site/worker/action."""
+    db_path = _find_db(Path(data_dir), "tasks.db")
+    if db_path is None:
+        return {"groups": [], "total": 0}
+    conn = _connect_readonly(db_path)
+    try:
+        if not _has_table(conn, "tasks"):
+            return {"groups": [], "total": 0}
+        rows = conn.execute(
+            "SELECT site_id, worker_type, action, COUNT(*) AS count FROM tasks "
+            "WHERE status = 'pending' "
+            "GROUP BY site_id, worker_type, action "
+            "ORDER BY count DESC, site_id ASC, worker_type ASC, action ASC;"
+        ).fetchall()
+    finally:
+        conn.close()
+    groups = [
+        {
+            "site_id": str(r["site_id"]),
+            "worker_type": str(r["worker_type"]),
+            "action": str(r["action"]),
+            "count": int(r["count"]),
+        }
+        for r in rows
+    ]
+    return {"groups": groups, "total": sum(g["count"] for g in groups)}
+
+
+def purge_pending_tasks(
+    data_dir: str | Path,
+    *,
+    site_id: str | None = None,
+    worker_type: str | None = None,
+    action: str | None = None,
+    dry_run: bool = True,
+) -> dict[str, Any]:
+    """Preview or delete pending tasks only (``dry_run`` defaults to True)."""
+    db_path = _find_db(Path(data_dir), "tasks.db")
+    if db_path is None:
+        return {
+            "ok": True,
+            "dry_run": dry_run,
+            "groups": [],
+            "total": 0,
+            "deleted": 0,
+            "message": "任务库不存在，无 pending 任务可清理。",
+        }
+    store = TaskStore(db_path)
+    try:
+        groups = store.count_purge_groups(
+            status="pending",
+            worker_type=worker_type or None,
+            action=action or None,
+            site_id=site_id or None,
+        )
+        total = sum(group.count for group in groups)
+        if dry_run:
+            deleted = 0
+            message = f"预演完成：匹配 {total} 条 pending 任务（未删除任何数据）。"
+        else:
+            deleted = store.delete_tasks(
+                status="pending",
+                worker_type=worker_type or None,
+                action=action or None,
+                site_id=site_id or None,
+            )
+            message = f"已清理 {deleted} 条 pending 任务。"
+    finally:
+        store.close()
+    return {
+        "ok": True,
+        "dry_run": dry_run,
+        "groups": [
+            {
+                "site_id": group.site_id,
+                "worker_type": group.worker_type,
+                "action": group.action,
+                "status": group.status,
+                "count": group.count,
+            }
+            for group in groups
+        ],
+        "total": total,
+        "deleted": deleted,
+        "message": message,
+    }
 
 
 def overview(data_dir: str | Path, sites_dir: str | Path) -> dict[str, Any]:
@@ -364,7 +793,7 @@ def overview(data_dir: str | Path, sites_dir: str | Path) -> dict[str, Any]:
             if st == "succeeded":
                 h["succeeded"] += 1
 
-    sites = list_sites(sites_dir)
+    sites = list_sites(sites_dir, include_test_targets=True)
     empty_health = {
         "tasks": 0,
         "active": 0,
