@@ -26,6 +26,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.contracts.config import default_lease_ttl_seconds
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import (
     SiteLimiterRegistry,
@@ -175,7 +176,7 @@ def run_worker_pool(
     http_client_factory: Callable[[int], Any] | None = None,
     limiter_registry: SiteLimiterRegistry | None = None,
     stop_event: threading.Event | None = None,
-    lease_ttl_seconds: int = 60,
+    lease_ttl_seconds: int | None = None,
     now: datetime | None = None,
     site_id: str | None = None,
 ) -> PoolStats:
@@ -197,6 +198,8 @@ def run_worker_pool(
     data_path = Path(data_dir)
     sites_path = Path(sites_dir)
     data_path.mkdir(parents=True, exist_ok=True)
+    if lease_ttl_seconds is None:
+        lease_ttl_seconds = default_lease_ttl_seconds()
 
     if concurrency == 1:
         stores = _build_stores(data_path)

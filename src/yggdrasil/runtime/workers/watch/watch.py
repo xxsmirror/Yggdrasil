@@ -24,6 +24,7 @@ from typing import Any
 
 from yggdrasil.capabilities.retry import NonRetryableError
 from yggdrasil.contracts.artifact import Artifact
+from yggdrasil.contracts.config import default_lease_ttl_seconds
 from yggdrasil.contracts.errors import LeaseOwnershipError
 from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.plugin import SiteManifest, TaskSpec
@@ -40,6 +41,7 @@ from yggdrasil.runtime.workers._dispatch import (
     persist_plugin_artifacts,
     persist_plugin_result,
     utc_now,
+    with_site_entity_keys,
 )
 from yggdrasil.storage.artifact_store import ArtifactStore
 from yggdrasil.storage.record_store import EventStore, RecordStore
@@ -81,7 +83,7 @@ class WatchWorker:
         clock: Any | None = None,
         sleeper: Any | None = None,
         lease_owner: str | None = None,
-        lease_ttl_seconds: int = 60,
+        lease_ttl_seconds: int | None = None,
         lease_renew_seconds: float | None = None,
         site_id: str | None = None,
     ) -> None:
@@ -95,11 +97,15 @@ class WatchWorker:
         self._sleeper = sleeper
         self._site_id = site_id
         self._lease_owner = lease_owner or f"watch-{new_id()}"
-        self._lease_ttl = lease_ttl_seconds
+        self._lease_ttl = (
+            lease_ttl_seconds
+            if lease_ttl_seconds is not None
+            else default_lease_ttl_seconds()
+        )
         self._lease_renew_interval = (
             float(lease_renew_seconds)
             if lease_renew_seconds is not None
-            else max(1.0, lease_ttl_seconds / 3.0)
+            else max(1.0, self._lease_ttl / 3.0)
         )
         self.last_artifacts: list[Artifact] = []
         self._current_artifact_uris: list[str] = []
@@ -286,9 +292,12 @@ class WatchWorker:
                 raw_bytes=raw,
             )
         else:
+            execution_task = with_site_entity_keys(
+                self._record_store, task, manifest.mode
+            )
             result = execute_plugin(
                 "full",
-                task=task,
+                task=execution_task,
                 ctx=ctx,
                 parser=plugin["parser"],
                 connector=plugin["connector"],

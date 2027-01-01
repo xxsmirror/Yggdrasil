@@ -8,13 +8,15 @@ Callers construct an isolated instance via :func:`create_app` with explicit
 from __future__ import annotations
 
 import os
+import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
-from fastapi import Body, FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import Body, FastAPI, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse, JSONResponse
 
 from yggdrasil.storage.lock import MaintenanceLockError
 from yggdrasil.ui import service
@@ -22,6 +24,84 @@ from yggdrasil.ui.automation import AutoCollectDaemon, UISettingsPatch, save_set
 
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 _INDEX_HTML = _STATIC_DIR / "index.html"
+_LOOPBACK_HOSTNAMES = frozenset({"127.0.0.1", "localhost", "::1"})
+_WRITE_METHODS = frozenset({"POST", "PUT", "DELETE", "PATCH"})
+
+
+def _parse_host_header(host_header: str | None) -> tuple[str, str | None] | None:
+    """Parse a ``Host`` header into ``(hostname, port)``; reject malformed values."""
+    if not host_header:
+        return None
+    raw = host_header.strip().lower()
+    if not raw:
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end <= 1:
+            return None
+        hostname = raw[1:end]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+            return hostname, rest[1:]
+        return hostname, None
+    if raw.count(":") > 1:
+        return None
+    if ":" in raw:
+        hostname, port = raw.rsplit(":", 1)
+        if not hostname or not port.isdigit():
+            return None
+        return hostname, port
+    return raw, None
+
+
+def _host_is_loopback(host_header: str | None) -> bool:
+    parsed = _parse_host_header(host_header)
+    return parsed is not None and parsed[0] in _LOOPBACK_HOSTNAMES
+
+
+def _same_origin_local(
+    url: str, host_header: str | None, *, allow_non_loopback: bool
+) -> bool:
+    """Validate an ``Origin``/``Referer`` value against the request ``Host``."""
+    try:
+        parsed = urlsplit(url.strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return False
+    if not host_header or parsed.netloc.lower() != host_header.strip().lower():
+        return False
+    parsed_host = _parse_host_header(parsed.netloc)
+    if parsed_host is None:
+        return False
+    if allow_non_loopback:
+        return True
+    return parsed_host[0] in _LOOPBACK_HOSTNAMES
+
+
+def _extract_auth_token(header_value: str | None) -> str | None:
+    """Extract a bearer/token credential from an ``Authorization`` header."""
+    if not header_value:
+        return None
+    parts = header_value.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() not in {"bearer", "token"}:
+        return None
+    token = parts[1].strip()
+    return token or None
+
+
+def _payload_dry_run(payload: dict[str, Any] | None) -> bool:
+    """Destructive endpoints default to ``dry_run=True`` unless explicitly false."""
+    if not payload:
+        return True
+    value = payload.get("dry_run", True)
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().lower() not in {"false", "0", "no", "off"}
+    return bool(value)
 
 
 def create_app(
@@ -29,11 +109,18 @@ def create_app(
     sites_dir: str | Path = "sites",
     *,
     shutdown_callback: Callable[[], None] | None = None,
+    auth_token: str | None = None,
 ) -> FastAPI:
     """Build a FastAPI app bound to the given runtime data and sites directories."""
     data_path = Path(data_dir).resolve()
     sites_path = Path(sites_dir).resolve()
     auto_daemon = AutoCollectDaemon(data_path, sites_path)
+    resolved_auth_token = (
+        auth_token if auth_token is not None else os.environ.get("YGG_UI_AUTH_TOKEN")
+    )
+    if resolved_auth_token is not None:
+        resolved_auth_token = resolved_auth_token.strip() or None
+    csrf_token = secrets.token_urlsafe(32)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
@@ -55,6 +142,61 @@ def create_app(
     app.state.auto_daemon = auto_daemon
     app.state.shutdown_callback = shutdown_callback
     app.state.uvicorn_server = None
+    app.state.csrf_token = csrf_token
+    app.state.auth_token = resolved_auth_token
+
+    @app.middleware("http")
+    async def local_security_middleware(
+        request: Request, call_next: Callable[[Request], Any]
+    ) -> Any:
+        """Enforce loopback Host, optional auth, and CSRF protections (H5)."""
+        host_header = request.headers.get("host")
+        allow_non_loopback = bool(resolved_auth_token)
+        if not allow_non_loopback and not _host_is_loopback(host_header):
+            return JSONResponse(
+                {"detail": "forbidden host: local console only accepts loopback"},
+                status_code=403,
+            )
+        if resolved_auth_token:
+            supplied = _extract_auth_token(request.headers.get("authorization"))
+            if supplied is None or not secrets.compare_digest(
+                supplied, resolved_auth_token
+            ):
+                return JSONResponse(
+                    {"detail": "unauthorized"},
+                    status_code=401,
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+        if request.method in _WRITE_METHODS:
+            origin = request.headers.get("origin")
+            if origin is not None and not _same_origin_local(
+                origin, host_header, allow_non_loopback=allow_non_loopback
+            ):
+                return JSONResponse(
+                    {"detail": "forbidden origin"}, status_code=403
+                )
+            referer = request.headers.get("referer")
+            if referer is not None and not _same_origin_local(
+                referer, host_header, allow_non_loopback=allow_non_loopback
+            ):
+                return JSONResponse(
+                    {"detail": "forbidden referer"}, status_code=403
+                )
+            content_type = request.headers.get("content-type", "")
+            if content_type.split(";")[0].strip().lower() != "application/json":
+                return JSONResponse(
+                    {"detail": "content-type must be application/json"},
+                    status_code=403,
+                )
+            supplied_csrf = request.headers.get("x-ygg-token")
+            if not supplied_csrf or not secrets.compare_digest(
+                supplied_csrf, csrf_token
+            ):
+                return JSONResponse(
+                    {"detail": "missing or invalid X-YGG-Token"},
+                    status_code=403,
+                )
+        return await call_next(request)
 
     @app.get("/api/health")
     def api_health() -> dict[str, Any]:
@@ -93,9 +235,11 @@ def create_app(
         }
 
     @app.get("/", include_in_schema=False)
-    def index() -> FileResponse:
-        """Serve the warm paper-toned single-page console."""
-        return FileResponse(str(_INDEX_HTML), media_type="text/html; charset=utf-8")
+    def index() -> HTMLResponse:
+        """Serve the warm paper-toned console with a per-process CSRF token."""
+        html = _INDEX_HTML.read_text(encoding="utf-8")
+        html = html.replace("__YGG_CSRF_TOKEN__", app.state.csrf_token)
+        return HTMLResponse(content=html, media_type="text/html")
 
     @app.get("/api/overview")
     def api_overview() -> dict[str, Any]:
@@ -199,7 +343,7 @@ def create_app(
     ) -> dict[str, Any]:
         """Preview or apply pending-only task purge (dry_run defaults to True)."""
         data = payload or {}
-        dry_run = bool(data.get("dry_run", True))
+        dry_run = _payload_dry_run(data)
         site_id = data.get("site_id")
         worker_type = data.get("worker_type")
         action = data.get("action")
@@ -220,8 +364,8 @@ def create_app(
     def api_action_gc(
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
-        """Run storage lifecycle GC (optional ``{"dry_run": true}``)."""
-        dry_run = bool(payload.get("dry_run", False)) if payload else False
+        """Run storage lifecycle GC (dry_run defaults to True)."""
+        dry_run = _payload_dry_run(payload)
         try:
             return service.run_gc(data_path, dry_run=dry_run)
         except MaintenanceLockError as exc:
@@ -231,8 +375,8 @@ def create_app(
     def api_action_archive(
         payload: dict[str, Any] | None = Body(default=None),
     ) -> dict[str, Any]:
-        """Run cold-lake Parquet archive (optional ``{"dry_run": true}``)."""
-        dry_run = bool(payload.get("dry_run", False)) if payload else False
+        """Run cold-lake Parquet archive (dry_run defaults to True)."""
+        dry_run = _payload_dry_run(payload)
         try:
             return service.run_archive(data_path, dry_run=dry_run)
         except MaintenanceLockError as exc:

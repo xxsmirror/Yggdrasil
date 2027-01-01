@@ -195,7 +195,9 @@ def test_run_site_test_isolated_and_repeats_without_dedupe(tmp_path: Path) -> No
     assert len(r1.records) == 2 and r1.elapsed_seconds >= 0
     assert {r.data["title"] for r in r1.records} == {"Alpha", "Beta"}
     assert len(r1.artifact_paths) == 1 and r1.artifact_paths[0].is_file()
-    # Raw snapshot saved on disk even via real ArtifactStore path.
+    # Raw snapshot saved on disk inside the isolated run directory (never production).
+    work_root = (tmp_path / "work").resolve()
+    assert work_root in r1.artifact_paths[0].resolve().parents
     assert fake.calls[0]["impersonate"] == "chrome"
     assert fake.calls[0]["proxies"] == {"http": "", "https": "", "all": ""}
 
@@ -204,6 +206,8 @@ def test_run_site_test_isolated_and_repeats_without_dedupe(tmp_path: Path) -> No
     assert not (data_dir / "tasks.db").exists()
     assert not (data_dir / "records.db").exists()
     assert not (data_dir / "events.db").exists()
+    assert not (data_dir / "artifacts").exists()
+    assert not (data_dir / "debug").exists()
 
     rb = run_site_test(
         "demo_rank",
@@ -246,10 +250,15 @@ def test_ygg_site_test_cli_variants_and_save_debug(tmp_path: Path, monkeypatch: 
     assert "entity_key=board_a:1" in res.output and "title=Alpha" in res.output
     assert "raw snapshots:" in res.output and "debug report:" in res.output
 
-    debug_files = list((data_dir / "debug").glob("*.json"))
-    assert len(debug_files) == 1
-    payload = json.loads(debug_files[0].read_text(encoding="utf-8"))
+    debug_line = next(
+        line for line in res.output.splitlines() if line.startswith("debug report:")
+    )
+    debug_file = Path(debug_line.split("debug report:", 1)[1].strip())
+    assert debug_file.is_file()
+    payload = json.loads(debug_file.read_text(encoding="utf-8"))
     assert payload["record_count"] == 2 and payload["ok"] is True
+    # Debug report and snapshots never pollute production data_dir.
+    assert not data_dir.exists()
 
     res_pos = runner.invoke(
         app, ["--data-dir", str(data_dir), "--sites-dir", str(sites), "site", "test", "demo_rank", "poll_b"]
@@ -261,7 +270,7 @@ def test_ygg_site_test_cli_variants_and_save_debug(tmp_path: Path, monkeypatch: 
         ["--data-dir", str(data_dir), "--sites-dir", str(sites), "site", "test", "demo_rank", "--action", "poll_b"],
     )
     assert res_opt.exit_code == 0 and "action=poll_b" in res_opt.output
-    assert not (data_dir / "tasks.db").exists()
+    assert not data_dir.exists()
 
 
 def test_ygg_site_test_cli_failure_and_unknown_site_exit_nonzero(
@@ -287,7 +296,7 @@ def test_ygg_site_test_cli_failure_and_unknown_site_exit_nonzero(
     )
     assert res.exit_code == 1
     assert "site test failed" in res.output
-    assert not (data_dir / "tasks.db").exists()
+    assert not data_dir.exists()
 
     missing = runner.invoke(
         app, ["--data-dir", str(data_dir), "--sites-dir", str(sites), "site", "test", "no_such_site"]

@@ -599,6 +599,19 @@ class RecordStore:
         finally:
             cur.close()
 
+    def list_entity_keys(self, site_id: str) -> list[str]:
+        """Return every anchored ``entity_key`` for one site (site-isolated)."""
+        cur = self._conn.cursor()
+        try:
+            cur.execute(
+                "SELECT DISTINCT entity_key FROM entity_latest "
+                "WHERE site_id = ? ORDER BY entity_key ASC;",
+                (site_id,),
+            )
+            return [str(row["entity_key"]) for row in cur.fetchall()]
+        finally:
+            cur.close()
+
     def latest(self, site_id: str, entity_key: str) -> Record | None:
         cur = self._conn.cursor()
         try:

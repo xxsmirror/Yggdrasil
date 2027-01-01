@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -37,6 +38,19 @@ from yggdrasil.ui.automation import AutoCollectDaemon
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 T0 = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
+LOCAL_BASE_URL = "http://127.0.0.1:8765"
+
+
+def _client(app: Any) -> TestClient:
+    """Loopback TestClient carrying valid CSRF token and JSON content type."""
+    return TestClient(
+        app,
+        base_url=LOCAL_BASE_URL,
+        headers={
+            "Content-Type": "application/json",
+            "X-YGG-Token": app.state.csrf_token,
+        },
+    )
 
 
 def _write_site(
@@ -227,7 +241,7 @@ def env(tmp_path: Path) -> dict[str, Path]:
 @pytest.fixture
 def client(env: dict[str, Path]) -> TestClient:
     app = create_app(data_dir=env["data_dir"], sites_dir=env["sites_dir"])
-    return TestClient(app)
+    return _client(app)
 
 
 def test_pyproject_ui_group_and_core_lightweight() -> None:
@@ -462,7 +476,7 @@ def test_records_missing_db_does_not_create_files(tmp_path: Path) -> None:
     data_dir = tmp_path / "empty_data"
     data_dir.mkdir()
     app = create_app(data_dir=data_dir, sites_dir=tmp_path)
-    c = TestClient(app)
+    c = _client(app)
     body = c.get("/api/records").json()
     assert body["records"] == [] and body["sites"] == [] and body["boards"] == []
     assert list(data_dir.iterdir()) == []
@@ -498,7 +512,13 @@ def test_actions_gc_dry_run_and_default(client: TestClient, env: dict[str, Path]
     assert body["files_deleted"] >= 1
     assert old_snap.is_file(), "dry-run GC must not delete files"
 
-    real = client.post("/api/actions/gc")  # default body omitted -> dry_run False
+    # Default body omitted (and explicit null) MUST stay preview-only (dry_run=True).
+    default = client.post("/api/actions/gc")
+    assert default.status_code == 200
+    assert default.json()["ok"] is True and default.json()["dry_run"] is True
+    assert old_snap.is_file()
+
+    real = client.post("/api/actions/gc", json={"dry_run": False})
     assert real.status_code == 200
     assert real.json()["ok"] is True and real.json()["dry_run"] is False
     assert not old_snap.exists()
@@ -513,6 +533,10 @@ def test_actions_archive_dry_run_and_missing_lake(
     body = dry.json()
     assert body["ok"] is True and body["dry_run"] is True
     assert "归档" in body["message"]
+
+    # Omitted body defaults to dry_run=True (never destructive by accident).
+    default = client.post("/api/actions/archive")
+    assert default.status_code == 200 and default.json()["dry_run"] is True
 
     # Simulate missing pyarrow ([lake] extra absent) -> clear install hint, no crash.
     monkeypatch.setitem(sys.modules, "pyarrow", None)
@@ -674,8 +698,9 @@ def test_windows_ui_scripts_have_bom_and_expected_content() -> None:
     assert shortcut_raw.startswith(b"\xef\xbb\xbf")
 
     launch = launch_raw.decode("utf-8-sig")
-    for needle in ("Yggdrasil", "Find-YggdrasilPython", ".env", "http://127.0.0.1:7897", "yggdrasil", "ui", "$RepoRoot"):
+    for needle in ("Yggdrasil", "Find-YggdrasilPython", ".env", "YGG_HTTP_PROXY", "未配置代理", "yggdrasil", "ui", "$RepoRoot"):
         assert needle in launch
+    assert "http://127.0.0.1:7897" not in launch
 
     shortcut = shortcut_raw.decode("utf-8-sig")
     for needle in ("WScript.Shell", "Yggdrasil 控制台.lnk", "launch_ui.ps1", "Remove", "ShouldProcess"):
@@ -695,7 +720,7 @@ def test_settings_defaults_and_persistence(tmp_path: Path) -> None:
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     app = create_app(data_dir=data_dir, sites_dir=tmp_path)
-    c = TestClient(app)
+    c = _client(app)
 
     body = c.get("/api/settings").json()
     assert body["auto_collect_enabled"] is True
@@ -717,7 +742,7 @@ def test_settings_defaults_and_persistence(tmp_path: Path) -> None:
     assert raw_file["check_interval_minutes"] == 15
 
     # A brand-new app instance reads the persisted file.
-    c2 = TestClient(create_app(data_dir=data_dir, sites_dir=tmp_path))
+    c2 = _client(create_app(data_dir=data_dir, sites_dir=tmp_path))
     assert c2.get("/api/settings").json()["auto_collect_enabled"] is False
     c3 = c2.post("/api/settings", json={"auto_maintenance_enabled": False}).json()
     assert c3["auto_maintenance_enabled"] is False
@@ -734,7 +759,7 @@ def test_daemon_switch_control_and_daily_maintenance(
     data_dir = tmp_path / "data"
     data_dir.mkdir()
     app = create_app(data_dir=data_dir, sites_dir=tmp_path)
-    c = TestClient(app)
+    c = _client(app)
 
     calls = {"collect": 0, "archive": 0, "gc": 0}
 
@@ -818,7 +843,7 @@ def test_daemon_lifespan_and_thread_wakeup_offline(
 
     app = create_app(data_dir=data_dir, sites_dir=tmp_path)
     daemon = app.state.auto_daemon
-    with TestClient(app) as c:
+    with _client(app) as c:
         assert daemon.is_running() is True
         assert c.get("/api/health").status_code == 200
     assert not daemon.is_running(), "lifespan shutdown must stop the daemon thread"
@@ -843,7 +868,7 @@ def test_shutdown_endpoint_triggers_graceful_server_exit(tmp_path: Path) -> None
     app = create_app(data_dir=data_dir, sites_dir=tmp_path, shutdown_callback=lambda: called.append(True))
     fake_server = types.SimpleNamespace(should_exit=False)
     app.state.uvicorn_server = fake_server
-    c = TestClient(app)
+    c = _client(app)
     resp = c.post("/api/system/shutdown")
     assert resp.status_code == 200
     body = resp.json()
@@ -929,7 +954,7 @@ def test_auto_maintenance_persisted_true_is_respected_and_index_unchecked(
         encoding="utf-8",
     )
     app = create_app(data_dir=data_dir, sites_dir=tmp_path)
-    c = TestClient(app)
+    c = _client(app)
     body = c.get("/api/settings").json()
     assert body["auto_maintenance_enabled"] is True
     assert body["auto_collect_enabled"] is False
@@ -950,7 +975,7 @@ def test_maintenance_endpoints_return_409_on_lock_and_daemon_skips(
 
     data_dir = env["data_dir"]
     app = create_app(data_dir=data_dir, sites_dir=env["sites_dir"])
-    c = TestClient(app)
+    c = _client(app)
     daemon = app.state.auto_daemon
 
     with maintenance_lock(data_dir):
@@ -1003,7 +1028,7 @@ def test_sites_pool_archetype_and_test_target_filter(tmp_path: Path) -> None:
         rpm=5,
     )
     app = create_app(data_dir=tmp_path / "data", sites_dir=sites_dir)
-    c = TestClient(app)
+    c = _client(app)
 
     default_sites = c.get("/api/sites").json()
     assert {s["site_id"] for s in default_sites} == {"rank_site", "doc_site"}
@@ -1135,7 +1160,7 @@ def test_records_pool_archetype_filters_snapshot_order_and_detail(tmp_path: Path
         store.close()
 
     app = create_app(data_dir=data_dir, sites_dir=tmp_path / "sites")
-    c = TestClient(app)
+    c = _client(app)
 
     snap = c.get(
         "/api/records",
@@ -1279,10 +1304,12 @@ def test_queue_preview_and_purge_dry_run_protection(
     assert by_key[("alpha_rank", "watch", "poll")] == 2
     assert by_key[("beta_feed", "watch", "fetch_page")] == 1
 
-    # Default (omitted dry_run) must be preview-only and delete nothing.
+    # Default (omitted dry_run / omitted body) must be preview-only and delete nothing.
     preview_default = client.post("/api/tasks/purge", json={}).json()
     assert preview_default["dry_run"] is True
     assert preview_default["total"] == 3 and preview_default["deleted"] == 0
+    preview_no_body = client.post("/api/tasks/purge").json()
+    assert preview_no_body["dry_run"] is True and preview_no_body["deleted"] == 0
     assert client.get("/api/tasks/queue").json()["total"] == 3
 
     preview = client.post(
@@ -1316,3 +1343,279 @@ def test_queue_preview_and_purge_dry_run_protection(
     # Non-pending rows (retry_wait / dead_letter / succeeded) are untouched.
     tasks = client.get("/api/tasks", params={"limit": 50}).json()
     assert tasks["count"] == 4
+
+
+def test_ui_security_host_origin_content_type_and_csrf(
+    env: dict[str, Path],
+) -> None:
+    app = create_app(data_dir=env["data_dir"], sites_dir=env["sites_dir"])
+    raw = TestClient(app, base_url=LOCAL_BASE_URL)
+
+    page = raw.get("/")
+    assert page.status_code == 200
+    assert "__YGG_CSRF_TOKEN__" not in page.text
+    assert app.state.csrf_token in page.text
+    assert "X-YGG-Token" in page.text
+
+    # Host must be loopback (with or without port / IPv6 brackets).
+    assert raw.get("/api/health", headers={"Host": "evil.example"}).status_code == 403
+    assert raw.get("/api/health", headers={"Host": "127.0.0.1:8765"}).status_code == 200
+    assert raw.get("/api/health", headers={"Host": "localhost:8765"}).status_code == 200
+    assert raw.get("/api/health", headers={"Host": "[::1]:8765"}).status_code == 200
+
+    token = app.state.csrf_token
+    good = {
+        "Content-Type": "application/json",
+        "X-YGG-Token": token,
+        "Origin": LOCAL_BASE_URL,
+    }
+    assert (
+        raw.post(
+            "/api/actions/gc",
+            json={"dry_run": True},
+            headers={**good, "Origin": "http://evil.example"},
+        ).status_code
+        == 403
+    )
+    assert (
+        raw.post(
+            "/api/actions/gc",
+            json={"dry_run": True},
+            headers={**good, "Referer": "http://evil.example/page"},
+        ).status_code
+        == 403
+    )
+    assert (
+        raw.post(
+            "/api/actions/gc",
+            content=b'{"dry_run": true}',
+            headers={"X-YGG-Token": token},
+        ).status_code
+        == 403
+    )
+    assert (
+        raw.post(
+            "/api/actions/gc",
+            content=b'{"dry_run": true}',
+            headers={"Content-Type": "text/plain", "X-YGG-Token": token},
+        ).status_code
+        == 403
+    )
+    assert (
+        raw.post(
+            "/api/actions/gc",
+            json={"dry_run": True},
+            headers={"Content-Type": "application/json"},
+        ).status_code
+        == 403
+    )
+    assert (
+        raw.post(
+            "/api/actions/gc",
+            json={"dry_run": True},
+            headers={"Content-Type": "application/json", "X-YGG-Token": "wrong"},
+        ).status_code
+        == 403
+    )
+    accepted = raw.post("/api/actions/gc", json={"dry_run": True}, headers=good)
+    assert accepted.status_code == 200 and accepted.json()["dry_run"] is True
+
+
+def test_ui_auth_token_required_when_configured(tmp_path: Path) -> None:
+    app = create_app(data_dir=tmp_path, sites_dir=tmp_path, auth_token="s3cret")
+    raw = TestClient(app, base_url=LOCAL_BASE_URL)
+    assert raw.get("/api/health").status_code == 401
+    assert (
+        raw.get("/api/health", headers={"Authorization": "Bearer wrong"}).status_code
+        == 401
+    )
+    assert (
+        raw.get("/api/health", headers={"Authorization": "Bearer s3cret"}).status_code
+        == 200
+    )
+    assert (
+        raw.get("/api/health", headers={"Authorization": "Token s3cret"}).status_code
+        == 200
+    )
+    headers = {
+        "Authorization": "Bearer s3cret",
+        "Content-Type": "application/json",
+        "X-YGG-Token": app.state.csrf_token,
+    }
+    assert (
+        raw.post("/api/tasks/purge", json={"dry_run": True}, headers=headers).status_code
+        == 200
+    )
+
+
+def test_cli_ui_rejects_non_loopback_host_without_auth_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yggdrasil.runtime.cli as cli_module
+
+    monkeypatch.delenv("YGG_UI_AUTH_TOKEN", raising=False)
+    monkeypatch.setattr(cli_module, "_load_ui_dotenv", lambda: None)
+    data_dir = tmp_path / "data"
+    res = CliRunner().invoke(
+        cli_app,
+        ["--data-dir", str(data_dir), "ui", "--host", "0.0.0.0", "--no-browser"],
+    )
+    assert res.exit_code == 1
+    assert "安全风险" in res.output and "YGG_UI_AUTH_TOKEN" in res.output
+    assert not data_dir.exists()
+
+
+def test_cli_ui_allows_non_loopback_host_with_auth_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import yggdrasil.runtime.cli as cli_module
+
+    monkeypatch.setenv("YGG_UI_AUTH_TOKEN", "s3cret")
+    monkeypatch.setattr(cli_module, "_load_ui_dotenv", lambda: None)
+    monkeypatch.setattr(cli_module, "_ui_already_running", lambda _url: False)
+    captured: dict[str, Any] = {}
+
+    class _FakeConfig:
+        def __init__(self, app_obj: Any, **kwargs: Any) -> None:
+            self.app = app_obj
+            self.kwargs = kwargs
+
+    class _FakeServer:
+        def __init__(self, config: Any) -> None:
+            self.config = config
+            self.should_exit = False
+
+        def run(self) -> None:
+            captured["app"] = self.config.app
+            captured["kwargs"] = self.config.kwargs
+
+    monkeypatch.setitem(
+        sys.modules,
+        "uvicorn",
+        types.SimpleNamespace(Config=_FakeConfig, Server=_FakeServer),
+    )
+    res = CliRunner().invoke(
+        cli_app,
+        [
+            "--data-dir", str(tmp_path / "data"),
+            "ui",
+            "--host", "0.0.0.0",
+            "--no-browser",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    assert "警告" in res.output
+    assert captured["app"].state.auth_token == "s3cret"
+
+
+def test_readonly_services_never_create_sqlite_files(tmp_path: Path) -> None:
+    from yggdrasil.storage.gc import run_storage_gc
+    from yggdrasil.storage.policy import StoragePolicy
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    purge = service.purge_pending_tasks(empty, dry_run=True)
+    assert purge["total"] == 0 and purge["deleted"] == 0
+    assert service.query_records(empty)["count"] == 0
+    assert service.query_tasks(empty)["count"] == 0
+    overview = service.overview(empty, tmp_path / "sites")
+    assert all(count == 0 for count in overview["task_counts"].values())
+    assert overview["task_counts"]["pending"] == 0
+    gc_report = run_storage_gc(empty, StoragePolicy(), dry_run=True)
+    assert gc_report.files_deleted == 0 and gc_report.rows_deleted == 0
+    assert list(empty.iterdir()) == []
+
+    missing = tmp_path / "never_created"
+    assert service.purge_pending_tasks(missing, dry_run=True)["total"] == 0
+    assert not missing.exists()
+
+
+def test_records_search_escapes_like_wildcards(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    store = RecordStore(data_dir / "records.db")
+    titles = {
+        "lit": "A_%_B",
+        "plain": "AxxB",
+        "pct": "100% done",
+        "under": "foo_bar",
+        "slash": r"path\to",
+    }
+    try:
+        for rid, title in titles.items():
+            store.save(
+                Record(
+                    record_id=rid,
+                    site_id="demo",
+                    task_id="t",
+                    schema_id="demo.item",
+                    schema_version="1.0",
+                    entity_key=rid,
+                    content_hash="a" * 64,
+                    data={"title": title},
+                    extracted_at=T0,
+                )
+            )
+    finally:
+        store.close()
+
+    app = create_app(data_dir=data_dir, sites_dir=tmp_path / "sites")
+    c = _client(app)
+    literal = c.get("/api/records", params={"q": "_%"}).json()
+    assert literal["count"] == 1
+    assert literal["records"][0]["title"] == "A_%_B"
+
+    underscore = c.get("/api/records", params={"q": "_"}).json()
+    assert {r["title"] for r in underscore["records"]} == {"A_%_B", "foo_bar"}
+
+    backslash = c.get("/api/records", params={"q": "\\"}).json()
+    assert backslash["count"] == 1 and backslash["records"][0]["title"] == r"path\to"
+
+
+def test_overview_sql_group_by_aggregates_full_dataset(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    store = TaskStore(data_dir / "tasks.db")
+    store.close()
+    conn = sqlite3.connect(str(data_dir / "tasks.db"))
+    try:
+        base = "2026-12-01T12:00:00+00:00"
+        late = "2026-12-01T13:00:00+00:00"
+        rows = [
+            (
+                f"ok-{i}", "bulk_site", "watch", "poll", None, "{}", f"ok-{i}",
+                10, "succeeded", 1, 3, None, None, base, None, None, base, base,
+            )
+            for i in range(20000)
+        ]
+        rows.extend(
+            (
+                f"dead-{i}", "bulk_site", "watch", "poll", None, "{}", f"dead-{i}",
+                10, "dead_letter", 1, 3, None, None, late, None, "err", late, late,
+            )
+            for i in range(50)
+        )
+        conn.executemany(
+            "INSERT INTO tasks (task_id, site_id, worker_type, action, target_url, "
+            "params, idempotency_key, priority, status, attempt, max_attempts, "
+            "lease_owner, lease_expires_at, next_run_at, parent_task_id, last_error, "
+            "created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    sites_dir = tmp_path / "sites"
+    _write_site(sites_dir, "bulk_site", proxy_mode="direct")
+    app = create_app(data_dir=data_dir, sites_dir=sites_dir)
+    c = _client(app)
+    body = c.get("/api/overview").json()
+    health = next(s["health"] for s in body["sites"] if s["site_id"] == "bulk_site")
+    assert health["tasks"] == 20050
+    assert health["succeeded"] == 20000
+    assert health["failed"] == 50
+    assert health["active"] == 0
+    assert health["last_status"] == "dead_letter"
+    assert body["task_counts"]["succeeded"] == 20000
+    assert body["task_counts"]["dead_letter"] == 50

@@ -22,6 +22,7 @@ from typing import Any
 
 from yggdrasil.capabilities.retry import NonRetryableError
 from yggdrasil.contracts.artifact import Artifact
+from yggdrasil.contracts.config import default_lease_ttl_seconds
 from yggdrasil.contracts.errors import LeaseOwnershipError
 from yggdrasil.contracts.record import Record
 from yggdrasil.contracts.task import Task
@@ -35,6 +36,7 @@ from yggdrasil.runtime.workers._dispatch import (
     persist_plugin_artifacts,
     persist_plugin_result,
     utc_now,
+    with_site_entity_keys,
 )
 from yggdrasil.storage.artifact_store import ArtifactStore
 from yggdrasil.storage.record_store import EventStore, RecordStore
@@ -58,7 +60,7 @@ class GraphWorker:
         clock: Any | None = None,
         sleeper: Any | None = None,
         lease_owner: str | None = None,
-        lease_ttl_seconds: int = 60,
+        lease_ttl_seconds: int | None = None,
         lease_renew_seconds: float | None = None,
         site_id: str | None = None,
     ) -> None:
@@ -72,11 +74,15 @@ class GraphWorker:
         self._sleeper = sleeper
         self._site_id = site_id
         self._lease_owner = lease_owner or f"graph-{new_id()}"
-        self._lease_ttl = lease_ttl_seconds
+        self._lease_ttl = (
+            lease_ttl_seconds
+            if lease_ttl_seconds is not None
+            else default_lease_ttl_seconds()
+        )
         self._lease_renew_interval = (
             float(lease_renew_seconds)
             if lease_renew_seconds is not None
-            else max(1.0, lease_ttl_seconds / 3.0)
+            else max(1.0, self._lease_ttl / 3.0)
         )
         self.last_artifacts: list[Artifact] = []
         self._current_artifact_uris: list[str] = []
@@ -148,14 +154,9 @@ class GraphWorker:
             clock=self._clock,
             sleeper=self._sleeper,
         )
-        execution_task = task
-        if manifest.mode == "full" and task.action == "crawl":
-            anchors = self._record_store.list_entity_latest(
-                site_id=task.site_id, limit=1_000_000
-            )
-            params = dict(task.params)
-            params["existing_entity_keys"] = [anchor.entity_key for anchor in anchors]
-            execution_task = task.model_copy(update={"params": params})
+        execution_task = with_site_entity_keys(
+            self._record_store, task, manifest.mode
+        )
         lite_artifact: Artifact | None = None
         if manifest.mode == "lite":
             resp = ctx.http.get(task.target_url or "")  # type: ignore[union-attr]

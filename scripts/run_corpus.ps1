@@ -7,7 +7,8 @@
     1. 将 YGG_DATA_DIR 强制固定为仓库根目录下的 .ygg_corpus（覆盖 .env 中的同名配置），
        所有 tasks/records/events/artifacts 均落在该独立目录，绝不触碰 .ygg_data。
     2. 自动定位 Conda `Yggdrasil` 环境的 python.exe，并读取仓库根目录 .env；
-       若 .env 与当前环境都未配置代理，则默认使用 http://127.0.0.1:7897。
+       代理仅从当前环境变量或 .env 读取（YGG_HTTP_PROXY / YGG_HTTPS_PROXY），
+       未配置时保持直连（由环境决定），脚本不会注入任何硬编码代理地址。
     3. 默认动作：向 .ygg_corpus 独立任务队列插入一条语料抓取任务（通过
        `--payload-json` 透传 {"limit": N}），并启动 worker 仅消费当前站点任务。
     4. -Stats 只读查看 .ygg_corpus 独立库统计（ygg storage stats）。
@@ -26,8 +27,6 @@
     只查看 .ygg_corpus 独立库统计，不入队也不执行抓取。
 .PARAMETER Worker
     worker 类型（watch | graph | media），默认 graph。
-.PARAMETER ProxyUrl
-    .env 与环境都未设置代理时使用的本地默认代理。
 
 .EXAMPLE
     powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\run_corpus.ps1 -Site core_econ -Action crawl -Limit 5 -Concurrency 2
@@ -41,8 +40,7 @@ param(
     [int]$Concurrency = 2,
     [switch]$Stats,
     [ValidateSet("watch", "graph", "media")]
-    [string]$Worker = "graph",
-    [string]$ProxyUrl = "http://127.0.0.1:7897"
+    [string]$Worker = "graph"
 )
 
 Set-StrictMode -Version 2.0
@@ -118,7 +116,7 @@ if (-not $PythonExe) {
 }
 
 # ---------------------------------------------------------------------------
-# 2. 读取仓库根目录 .env（KEY=VALUE），代理缺省兜底 http://127.0.0.1:7897
+# 2. 读取仓库根目录 .env（KEY=VALUE），代理仅取自环境变量或 .env
 # ---------------------------------------------------------------------------
 $envFile = Join-Path $RepoRoot ".env"
 if (Test-Path -LiteralPath $envFile) {
@@ -136,8 +134,10 @@ if (Test-Path -LiteralPath $envFile) {
         Set-Item -Path ("Env:" + $key) -Value $val
     }
 }
-if (-not $env:YGG_HTTP_PROXY) { $env:YGG_HTTP_PROXY = $ProxyUrl }
-if (-not $env:YGG_HTTPS_PROXY) { $env:YGG_HTTPS_PROXY = $env:YGG_HTTP_PROXY }
+if ($env:YGG_HTTP_PROXY -and -not $env:YGG_HTTPS_PROXY) { $env:YGG_HTTPS_PROXY = $env:YGG_HTTP_PROXY }
+$ProxyDisplay = "未配置代理（直连 / 由环境决定）"
+if ($env:YGG_HTTP_PROXY) { $ProxyDisplay = $env:YGG_HTTP_PROXY }
+elseif ($env:YGG_HTTPS_PROXY) { $ProxyDisplay = $env:YGG_HTTPS_PROXY }
 
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
@@ -193,7 +193,8 @@ if (-not (Test-Path -LiteralPath $manifestPath)) {
 }
 
 Write-Host ("语料库独立数据目录：{0}" -f $CorpusDir) -ForegroundColor Cyan
-Write-Host ("代理：{0}" -f $env:YGG_HTTP_PROXY) -ForegroundColor DarkGray
+Write-Host ("代理：{0}" -f $ProxyDisplay) -ForegroundColor DarkGray
+Write-CorpusLog ("[{0}] proxy={1}" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), $ProxyDisplay)
 
 # PowerShell 5 原生参数传递会吞掉未转义的内部双引号，这里将 JSON 内部引号转义后交给 python。
 $payloadJson = '{\"limit\":' + $Limit + '}'

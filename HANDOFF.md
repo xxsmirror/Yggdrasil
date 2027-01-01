@@ -1,9 +1,18 @@
 # Yggdrasil — Session Handoff
 
 ## Current Status
-- Active Stage: **Slice 12D MediaWorker 流式零 OOM 与存储引擎一致性加固** — **DONE（离线验证全绿：476 passed, 1 warning；ruff / docs sync --check 全绿；等待用户验收，未执行 Git 提交）**。
-- Baseline: Slice 12C 基线 451 passed → 当前 476 passed（净增 25 项）；历史切片完整记录已无损归档至 `docs/archive/HANDOFF_HISTORY.md`。
-- Working tree: 未提交工作树含 Slice 11B 实弹验收修复 + 11C + 12A + 12B + 12C + 12D。
+- Active Stage: **Slice 12E 本地 UI 安全防护、真只读隔离、CLI/site_test 零副作用与脚本配置收口** — **DONE（离线验证全绿：489 passed, 1 warning；ruff / docs sync --check 全绿；3 个 .ps1 解析零错误；等待用户验收，未执行 Git 提交）**。
+- Baseline: Slice 12D 基线 476 passed → 当前 489 passed（净增 13 项）；历史切片完整记录已无损归档至 `docs/archive/HANDOFF_HISTORY.md`。
+- Working tree: 未提交工作树含 Slice 11B 实弹验收修复 + 11C + 12A + 12B + 12C + 12D + 12E。
+
+## Slice 12E Completion Record（全量审计清零 3/4：H5/M13/L7/L8/L9/L10）
+- **1. [H5] UI 安全防护与安全默认值**：`ui/app.py` 新增本机安全中间件：`Host` 仅允许回环（`127.0.0.1`/`localhost`/`[::1]` 含端口）；所有 POST/PUT/DELETE/PATCH 强校验同源 `Origin`/`Referer`、`Content-Type: application/json`、进程级随机 `X-YGG-Token`（页面 meta 注入 + 前端 `fetchJson` 自动附带），缺失/跨站/错误均 403；`/api/actions/gc|archive`、`/api/tasks/purge` 的 `dry_run` 统一默认 `True`（仅显式 `{"dry_run": false}` 执行）；`ygg ui --host` 非 loopback 默认拒绝启动并提示风险，仅配置 `YGG_UI_AUTH_TOKEN` 后放行且校验 `Authorization: Bearer|Token`。
+- **2. [M13] 真只读连接**：`ui/service.py` 与 `storage/gc.py` 只读连接先判 `.db` 存在（缺失直接返回空/跳过，绝不建库），存在时用 SQLite URI `mode=ro` + `PRAGMA query_only=ON`（无活跃 `-wal` 时加 `immutable=1` 防新建 `-shm/-wal`）；`purge_pending_tasks(dry_run=True)` 改纯只读 SQL 聚合，不再实例化 `TaskStore`。
+- **3. [L7] CLI 惰性目录创建**：根回调移除无条件 `data_dir.mkdir`，仅 `enqueue`/`schedule run`/非 dry-run 维护/`ui` 等写命令按需建目录；`status` 在目录缺失时输出零统计、`tasks purge` 在库缺失时返回 0；`--help`、`docs sync --check` 与只读命令零磁盘副作用。
+- **4. [L8] `site_test` 产物彻底隔离**：`runtime/site_test.py` 将 artifacts、debug 报告与临时 DB 全部放入独立临时隔离目录，移除共享产物目录前后 diff 扫描，改由 `_TrackingArtifactStore` + `worker.last_artifacts` 显式追踪返回；生产 `data_dir/artifacts` 与 `debug` 永不被写入，CLI `site test` 不再创建 `data_dir`。
+- **5. [L9] 配置读取与脚本收口**：新增 `contracts/config.py` 真实读取 `YGG_LOG_LEVEL`/`YGG_DEFAULT_LEASE_TTL`/`YGG_DEFAULT_BASE_DELAY`/`YGG_DEFAULT_MAX_DELAY`（默认 60/30/3600/INFO，非法值安全回退），接入 `TaskStore`/runner/三 Worker 与 CLI `configure_logging()`；`scripts/{run_corpus,launch_ui,run_daily_collect}.ps1`（保持 UTF-8 BOM）移除硬编码 `127.0.0.1:7897`，代理仅取自环境变量或 `.env` 并在日志如实提示；`.env.example` 补齐 `YGG_UI_AUTH_TOKEN` 说明。
+- **6. [L10] 搜索转义、SQL 聚合与按站实体键**：`/api/records` 的 `q` 转义 `%`/`_`/`\` 并 `LIKE ? ESCAPE '\'`；`overview` 站点健康改 SQL `GROUP BY` 全量聚合（含最新 `last_status` 窗口查询）；`RecordStore.list_entity_keys(site_id)` + `_dispatch.with_site_entity_keys` 使 Graph/Watch full 模式仅加载当前 `site_id` 的 `entity_latest` 实体键。
+- **7. 测试与门禁**：新增/更新离线单测覆盖 H5/M13/L7/L8/L9/L10（跨站 Origin/Referer、缺失 JSON Content-Type、缺失/错误 CSRF、Host 校验、默认 dry_run、非 loopback 拒绝与令牌放行、空目录只读零建库、`docs sync --check`/`--help`/只读命令不建 `data_dir`、`site_test` 不写生产目录、4 项配置生效、`q="_%"` 字面搜索、>20000 行 SQL 聚合准确、Graph/Watch full 模式按站实体键）；PowerShell 解析器校验 3 个 `.ps1` 均 OK；`ruff check src sites tests` 全绿；`ygg docs sync`（两份 unchanged）与 `--check` 全绿；全量 `pytest -q` → **489 passed, 1 warning**（唯一 warning 为 Starlette TestClient httpx 上游弃用提示）。红线遵守：未改动 `exporter/` 与 `tests/architecture/_linter.py`；`ygg-export` 轻量边界与 AST 审计保持通过；未提交 Git。
 
 ## Slice 12D Completion Record（全量审计清零 2/4：H4/M4/M5/M10/M12/M14/L1/L5/L6）
 - **1. [H4] 媒体下载真流式落盘**：`storage/artifact_store.py` 新增 `save_from_path`/`commit_file`：分块计算 SHA-256 与大小、校验 `expected_sha256/expected_size`，同盘 `os.replace` 原子移动、跨盘分块复制到 `.tmp` 后原子替换，支持流式 zstd 压缩；`runtime/workers/media/downloader.py` 提交阶段彻底移除 `part_path.read_bytes()`，改走 `save_from_path(..., move=True)`，内存峰值常量级。
@@ -23,9 +32,8 @@
 - 更早历史（11A/11B/11C、Patch v1.3.1 及之前）详见 `docs/archive/HANDOFF_HISTORY.md`；Slice 12C 摘要见上。
 
 ## Next Plan
-1. **Slice 12E**：剩余全量审计项清零（3/4，UI/exporter/架构 linter/scripts 等未触及范围）。
-2. **Slice 12F**：剩余全量审计项清零（4/4）。
-3. 用户本机验收 Slice 12D 后授权 Git 提交；`.ygg_corpus/` 补入 `.gitignore` 待用户确认。
+1. **Slice 12F**：剩余全量审计项清零（4/4：`exporter/` 与 `tests/architecture/_linter.py` 等）。
+2. 用户本机验收 Slice 12E 后授权 Git 提交；`.ygg_corpus/` 补入 `.gitignore` 待用户确认。
 
 ## Quick Handoff Tips
 - 本机默认 `python` 为 Conda base（未装依赖）；测试/CLI 请用 `E:\PythonEnvironment\conda\envs\Yggdrasil\python.exe -m ...`（或 `conda activate Yggdrasil`）。

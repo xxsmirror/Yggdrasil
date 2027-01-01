@@ -6,7 +6,8 @@
 .DESCRIPTION
     1. 自动定位 Conda `Yggdrasil` 环境的 python.exe（不依赖当前终端已执行 conda activate）。
     2. 读取仓库根目录 `.env`（KEY=VALUE 格式）写入当前进程环境变量；
-       若未配置 YGG_HTTP_PROXY，则默认使用本地代理 http://127.0.0.1:7897。
+       代理仅取自当前环境变量或 .env（YGG_HTTP_PROXY / YGG_HTTPS_PROXY），
+       未配置时保持直连（由环境决定），不注入任何硬编码代理。
     3. 依次静默执行 `schedule run --once` 与 `run --worker watch -c 4`。
     4. 加 `-Maintenance` 开关时，额外执行 `storage archive` 与 `storage gc`。
     日志统一追加写入 `<数据目录>/logs/daily.log`（默认 `.ygg_data/logs/daily.log`）。
@@ -16,8 +17,7 @@
 #>
 [CmdletBinding()]
 param(
-    [switch]$Maintenance,
-    [string]$ProxyUrl = "http://127.0.0.1:7897"
+    [switch]$Maintenance
 )
 
 Set-StrictMode -Version 2.0
@@ -109,9 +109,11 @@ if (Test-Path -LiteralPath $envFile) {
     }
 }
 
-# 代理兜底：.env 与环境中都未设置时，使用本地默认代理 http://127.0.0.1:7897
-if (-not $env:YGG_HTTP_PROXY) { $env:YGG_HTTP_PROXY = $ProxyUrl }
-if (-not $env:YGG_HTTPS_PROXY) { $env:YGG_HTTPS_PROXY = $env:YGG_HTTP_PROXY }
+# 代理仅取自环境变量或 .env；未配置时保持直连（由环境决定）
+if ($env:YGG_HTTP_PROXY -and -not $env:YGG_HTTPS_PROXY) { $env:YGG_HTTPS_PROXY = $env:YGG_HTTP_PROXY }
+$ProxyDisplay = "未配置代理（直连 / 由环境决定）"
+if ($env:YGG_HTTP_PROXY) { $ProxyDisplay = $env:YGG_HTTP_PROXY }
+elseif ($env:YGG_HTTPS_PROXY) { $ProxyDisplay = $env:YGG_HTTPS_PROXY }
 
 # 确保子进程管道输出为 UTF-8，避免日志中文乱码
 $env:PYTHONIOENCODING = "utf-8"
@@ -155,7 +157,7 @@ function Invoke-YggStep {
     return $code
 }
 
-Write-LogLine ("[{0}] ******** 每日采集批次启动 (Maintenance={1}, Proxy={2}) ********" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), [bool]$Maintenance, $env:YGG_HTTP_PROXY)
+Write-LogLine ("[{0}] ******** 每日采集批次启动 (Maintenance={1}, Proxy={2}) ********" -f (Get-Date -Format "yyyy-MM-dd HH:mm:ss"), [bool]$Maintenance, $ProxyDisplay)
 
 $exitCode = 0
 

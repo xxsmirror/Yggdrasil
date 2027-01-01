@@ -31,6 +31,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.contracts.config import default_lease_ttl_seconds
 from yggdrasil.contracts.event import Event
 from yggdrasil.contracts.record import Record
 from yggdrasil.contracts.task import Task
@@ -85,7 +86,7 @@ class MediaWorker:
         downloader: ResumableDownloader | None = None,
         binary_runner: BinaryRunner | None = None,
         lease_owner: str | None = None,
-        lease_ttl_seconds: int = 60,
+        lease_ttl_seconds: int | None = None,
         lease_renew_seconds: int = 60,
         clock: Callable[[], datetime] | None = None,
         sites_dir: str | Path | None = None,
@@ -111,7 +112,11 @@ class MediaWorker:
         self._clients: dict[str, Any] = {}
         self._binary_runner = binary_runner
         self._lease_owner = lease_owner or f"media-{new_id()}"
-        self._lease_ttl = lease_ttl_seconds
+        self._lease_ttl = (
+            lease_ttl_seconds
+            if lease_ttl_seconds is not None
+            else default_lease_ttl_seconds()
+        )
         self._lease_renew_seconds = lease_renew_seconds
         self._clock = clock  # injectable clock for deterministic lease renewal
 

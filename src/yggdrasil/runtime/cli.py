@@ -23,6 +23,7 @@ from typing import Any
 
 import typer
 
+from yggdrasil.contracts.config import configure_logging, default_log_level
 from yggdrasil.contracts.task import Task
 from yggdrasil.runtime.plugin_loader import _validate_site_id, load_manifest
 from yggdrasil.runtime.runner import run_worker_pool
@@ -64,9 +65,16 @@ def _root(
     ),
 ) -> None:
     """Configure global data / sites directories for all subcommands."""
+    configure_logging()
     _state["data_dir"] = data_dir or Path(os.environ.get("YGG_DATA_DIR", ".ygg_data"))
     _state["sites_dir"] = sites_dir or Path(os.environ.get("YGG_SITES_DIR", "sites"))
-    _state["data_dir"].mkdir(parents=True, exist_ok=True)
+
+
+def _ensure_data_dir() -> Path:
+    """Create ``data_dir`` lazily only on commands that actually write data."""
+    data_dir = _state["data_dir"]
+    data_dir.mkdir(parents=True, exist_ok=True)
+    return data_dir
 
 
 def _task_store() -> TaskStore:
@@ -348,6 +356,7 @@ def enqueue(
         created_at=now,
         updated_at=now,
     )
+    _ensure_data_dir()
     store = _task_store()
     try:
         _, inserted = store.enqueue(task, now=now)
@@ -431,6 +440,21 @@ def _discovered_site_ids() -> list[str]:
 @app.command()
 def status() -> None:
     """Show task status stats, total records, and the last 5 events."""
+    if not _state["data_dir"].is_dir():
+        typer.echo("task status counts:")
+        for status_name in (
+            "pending",
+            "leased",
+            "retry_wait",
+            "succeeded",
+            "dead_letter",
+            "cancelled",
+        ):
+            typer.echo(f"  {status_name}: 0")
+        typer.echo("total tasks: 0")
+        typer.echo("total records: 0")
+        typer.echo("recent events:")
+        return
     task_store = _task_store()
     record_store = _record_store()
     event_store = _event_store()
@@ -496,6 +520,13 @@ def tasks_purge(
             "--all together with --apply (or provide --status/--worker/--action/--site)."
         )
         raise typer.Exit(code=1)
+    if not (_state["data_dir"] / "tasks.db").is_file():
+        if not apply:
+            typer.echo("tasks purge dry-run (nothing deleted; pass --apply to delete):")
+            typer.echo("total matched: 0")
+        else:
+            typer.echo("tasks purge applied: deleted 0 task(s)")
+        return
     store = _task_store()
     try:
         groups = store.count_purge_groups(
@@ -535,6 +566,7 @@ def schedule_run(
     dispatched tasks: run this scheduler in one process (or cron) and a worker
     in another; they coordinate purely through the TaskStore ledger.
     """
+    _ensure_data_dir()
     store = _task_store()
     try:
         if once:
@@ -628,6 +660,8 @@ def storage_archive(
     """Two-phase atomic archive of hot records into Parquet (Zstd) + entity cards."""
     from yggdrasil.storage.archiver import run_storage_archive
 
+    if not dry_run:
+        _ensure_data_dir()
     try:
         report = run_storage_archive(
             _state["data_dir"],
@@ -672,6 +706,8 @@ def storage_rollup(
     """Roll up cold lake detail into monthly / daily summary Parquet tables."""
     from yggdrasil.storage.rollup import run_storage_rollup
 
+    if not dry_run:
+        _ensure_data_dir()
     try:
         report = run_storage_rollup(
             _state["data_dir"],
@@ -710,6 +746,8 @@ def storage_gc(
     ),
 ) -> None:
     """Run snapshot TTL/quota eviction and DB row TTL cleanup."""
+    if not dry_run:
+        _ensure_data_dir()
     try:
         report = run_storage_gc(
             _state["data_dir"], StoragePolicy(), dry_run=dry_run
@@ -788,6 +826,14 @@ def _ui_already_running(url: str) -> bool:
         return False
 
 
+def _is_loopback_bind_host(host: str) -> bool:
+    """Return True for loopback bind addresses accepted by the local console."""
+    value = host.strip().lower()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    return value in {"127.0.0.1", "localhost", "::1"}
+
+
 def _load_ui_dotenv() -> None:
     """Load repo ``.env`` defaults (e.g. proxy vars) without overriding env vars."""
     env_path = Path(".env")
@@ -841,6 +887,20 @@ def ui_console(
         )
         raise typer.Exit(code=1) from exc
 
+    _load_ui_dotenv()
+    auth_token = (os.environ.get("YGG_UI_AUTH_TOKEN") or "").strip() or None
+    if not _is_loopback_bind_host(host):
+        if not auth_token:
+            typer.echo(
+                "安全风险：ygg ui 仅允许绑定本机回环地址（127.0.0.1 / localhost / ::1）。\n"
+                "如需绑定非回环地址，请先显式配置认证令牌环境变量 YGG_UI_AUTH_TOKEN，"
+                "请求需携带 Authorization: Bearer <token>。"
+            )
+            raise typer.Exit(code=1)
+        typer.echo(
+            "警告：正在绑定非回环地址，已启用 YGG_UI_AUTH_TOKEN Bearer/Token 认证保护。"
+        )
+
     url_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"http://{url_host}:{port}"
 
@@ -851,15 +911,19 @@ def ui_console(
             webbrowser.open(url)
         return
 
-    _load_ui_dotenv()
     data_path = Path(_state["data_dir"])
     data_path.mkdir(parents=True, exist_ok=True)
     pid_path = data_path / "ui.pid"
 
     app_obj = ui_app_module.create_app(
-        data_dir=data_path, sites_dir=_state["sites_dir"]
+        data_dir=data_path,
+        sites_dir=_state["sites_dir"],
+        auth_token=auth_token,
     )
-    config = uvicorn.Config(app_obj, host=host, port=port, log_level="info")
+    uvicorn_level = default_log_level().lower()
+    if uvicorn_level not in ("critical", "error", "warning", "info", "debug", "trace"):
+        uvicorn_level = "info"
+    config = uvicorn.Config(app_obj, host=host, port=port, log_level=uvicorn_level)
     server = uvicorn.Server(config)
     app_obj.state.uvicorn_server = server
 

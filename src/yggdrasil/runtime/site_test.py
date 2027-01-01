@@ -4,8 +4,9 @@
 ``manifest.yaml`` (proxy_mode, rate limits, capability gating) while keeping all
 task / record / event state in isolated temporary SQLite stores — it NEVER
 writes to the production ``tasks.db`` / ``records.db`` / ``events.db`` queue and
-is never limited by scheduler time-bucket idempotency. Raw snapshots land in the
-standard ``ArtifactStore`` under ``<data_dir>/artifacts``.
+is never limited by scheduler time-bucket idempotency. Raw snapshots, debug
+reports and temporary SQLite ledgers all land inside one isolated temporary run
+directory — never in production ``data_dir/artifacts`` or ``data_dir/debug``.
 """
 
 from __future__ import annotations
@@ -47,6 +48,29 @@ class SiteTestReport:
     artifact_paths: list[Path] = field(default_factory=list)
     error: str | None = None
     debug_path: Path | None = None
+
+
+class _TrackingArtifactStore(ArtifactStore):
+    """ArtifactStore that explicitly records every artifact saved in this run."""
+
+    def __init__(self, root: Path) -> None:
+        super().__init__(root)
+        self.saved: list[Any] = []
+
+    def save(self, *args: Any, **kwargs: Any) -> Any:
+        artifact = super().save(*args, **kwargs)
+        self.saved.append(artifact)
+        return artifact
+
+    def save_from_path(self, *args: Any, **kwargs: Any) -> Any:
+        artifact = super().save_from_path(*args, **kwargs)
+        self.saved.append(artifact)
+        return artifact
+
+    def commit_file(self, *args: Any, **kwargs: Any) -> Any:
+        artifact = super().commit_file(*args, **kwargs)
+        self.saved.append(artifact)
+        return artifact
 
 
 def resolve_action_target(
@@ -127,13 +151,18 @@ def run_site_test(
     offline = transport is not None or impersonate_transport is not None
     eff_sleeper = sleeper if sleeper is not None else ((lambda _s: None) if offline else None)
 
-    data_path = Path(data_dir)
-    artifact_store = ArtifactStore(data_path / "artifacts")
-    before_files = (
-        {p.resolve() for p in artifact_store.root.rglob("*") if p.is_file()}
-        if artifact_store.root.exists()
-        else set()
+    # Every side effect of a site check (snapshots, debug report, temporary
+    # SQLite ledgers) lives inside one isolated run directory and NEVER inside
+    # the production data_dir/artifacts or data_dir/debug trees (L8).
+    if work_dir is not None:
+        Path(work_dir).mkdir(parents=True, exist_ok=True)
+    isolation_root = Path(
+        tempfile.mkdtemp(
+            prefix="ygg_site_test_",
+            dir=str(work_dir) if work_dir is not None else None,
+        )
     )
+    artifact_store = _TrackingArtifactStore(isolation_root / "artifacts")
 
     owns_client = http_client is None
     client = http_client or _build_site_http_client(
@@ -168,18 +197,11 @@ def run_site_test(
     error: str | None = None
     elapsed = 0.0
     worker: Any | None = None
-    if work_dir is not None:
-        Path(work_dir).mkdir(parents=True, exist_ok=True)
-    tmp_ctx = tempfile.TemporaryDirectory(
-        prefix="ygg_site_test_", dir=str(work_dir) if work_dir is not None else None,
-        ignore_cleanup_errors=True,
-    )
     task_store = record_store = event_store = None
     try:
-        tmp_path = Path(tmp_ctx.name)
-        task_store = TaskStore(tmp_path / "tasks.db")
-        record_store = RecordStore(tmp_path / "records.db")
-        event_store = EventStore(tmp_path / "events.db")
+        task_store = TaskStore(isolation_root / "tasks.db")
+        record_store = RecordStore(isolation_root / "records.db")
+        event_store = EventStore(isolation_root / "events.db")
         task_store.enqueue(task, now=start)
         worker = worker_cls(
             task_store=task_store,
@@ -209,29 +231,23 @@ def run_site_test(
                 store.close()
         if owns_client and hasattr(client, "close"):
             client.close()
-        tmp_ctx.cleanup()
 
-    after_files = (
-        {p.resolve() for p in artifact_store.root.rglob("*") if p.is_file()}
-        if artifact_store.root.exists()
-        else set()
-    )
     artifact_paths: list[Path] = []
     seen_paths: set[Path] = set()
-    for art in (getattr(worker, "last_artifacts", None) or []):
+    tracked_artifacts = [
+        *artifact_store.saved,
+        *(getattr(worker, "last_artifacts", None) or []),
+    ]
+    for art in tracked_artifacts:
         candidate = artifact_store.root.joinpath(*PurePosixPath(art.storage_uri).parts).resolve()
         if candidate.is_file() and candidate not in seen_paths:
             seen_paths.add(candidate)
             artifact_paths.append(candidate)
-    for path in sorted(after_files - before_files):
-        if path not in seen_paths:
-            seen_paths.add(path)
-            artifact_paths.append(path)
 
     ok = stored_status == "succeeded" and error is None
     debug_path: Path | None = None
     if save_debug:
-        debug_dir = data_path / "debug"
+        debug_dir = isolation_root / "debug"
         debug_dir.mkdir(parents=True, exist_ok=True)
         stamp = (now.astimezone(UTC) if now is not None else datetime.now(UTC)).strftime(
             "%Y%m%dT%H%M%S"
@@ -257,6 +273,20 @@ def run_site_test(
             ),
             encoding="utf-8",
         )
+
+    # Drop temporary SQLite ledgers but keep artifacts/debug reports reachable
+    # at the returned paths (all inside the isolated run directory).
+    for db_name in ("tasks.db", "records.db", "events.db"):
+        for suffix in ("", "-wal", "-shm"):
+            try:
+                (isolation_root / f"{db_name}{suffix}").unlink(missing_ok=True)
+            except OSError:
+                pass
+    if not any(isolation_root.iterdir()):
+        try:
+            isolation_root.rmdir()
+        except OSError:
+            pass
 
     return SiteTestReport(
         site_id=site_id,

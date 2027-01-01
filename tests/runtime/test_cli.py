@@ -190,3 +190,27 @@ def test_enqueue_payload_json_and_run_site_filter(tmp_path: Path) -> None:
     )
     assert r_beta.exit_code == 0, r_beta.output
     assert "processed=1" in r_beta.output
+
+
+def test_help_and_readonly_commands_never_create_data_dir(tmp_path: Path) -> None:
+    sites = tmp_path / "sites"
+    sites.mkdir()
+    runner = CliRunner()
+    data_dir = tmp_path / "never_created_data"
+
+    invocations = [
+        ["--data-dir", str(data_dir), "--help"],
+        ["--data-dir", str(data_dir), "--sites-dir", str(sites), "site", "list"],
+        ["--data-dir", str(data_dir), "--sites-dir", str(sites), "status"],
+        [
+            "--data-dir", str(data_dir), "--sites-dir", str(sites),
+            "tasks", "purge", "--status", "pending",
+        ],
+        [
+            "--data-dir", str(data_dir), "--sites-dir", str(sites),
+            "docs", "sync", "--check", "--docs-dir", str(tmp_path / "docs"),
+        ],
+    ]
+    for args in invocations:
+        runner.invoke(app, args)
+        assert not data_dir.exists(), f"command created data_dir: {args}"

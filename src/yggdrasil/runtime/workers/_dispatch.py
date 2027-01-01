@@ -72,6 +72,22 @@ def utc_now(now: datetime | None = None) -> datetime:
     return now.astimezone(UTC)
 
 
+def with_site_entity_keys(
+    record_store: RecordStore, task: Task, mode: str
+) -> Task:
+    """Inject site-scoped ``existing_entity_keys`` for full-mode plugin tasks.
+
+    Only anchors belonging to ``task.site_id`` are loaded, never the global
+    ``entity_latest`` table, so unrelated sites never pollute memory or cause
+    cross-site incremental-skip mistakes.
+    """
+    if mode != "full":
+        return task
+    params = dict(task.params)
+    params["existing_entity_keys"] = record_store.list_entity_keys(task.site_id)
+    return task.model_copy(update={"params": params})
+
+
 class LeaseHeartbeat:
     """Background lease-renewal heartbeat shared by long-running workers.
 

@@ -41,8 +41,6 @@ _TASK_STATUSES = (
     "dead_letter",
     "cancelled",
 )
-_ACTIVE_TASK_STATUSES = frozenset({"pending", "leased"})
-_ERROR_TASK_STATUSES = frozenset({"retry_wait", "dead_letter"})
 
 # Module-level guard preventing concurrent full-site collection runs.
 _COLLECT_LOCK = threading.Lock()
@@ -52,8 +50,18 @@ _SITE_RUNS: dict[str, dict[str, Any]] = {}
 
 
 def _connect_readonly(db_path: Path) -> sqlite3.Connection:
-    """Open an existing SQLite DB read-only without leaving WAL/SHM files."""
-    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=5.0)
+    """Open an existing SQLite DB strictly read-only without creating files.
+
+    Uses URI read-only mode plus ``PRAGMA query_only = ON``. When no active
+    ``-wal`` sidecar exists, ``immutable=1`` prevents SQLite from creating
+    fresh ``-shm``/``-wal`` files just to read a checkpointed WAL-mode DB.
+    """
+    if not db_path.is_file():
+        raise FileNotFoundError(str(db_path))
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    if not db_path.with_name(db_path.name + "-wal").is_file():
+        uri += "&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA query_only = ON;")
@@ -265,6 +273,11 @@ _ARCHETYPE_FALLBACK_SQL = (
 )
 
 
+def _escape_like(term: str) -> str:
+    """Escape SQL ``LIKE`` wildcards so user input matches literally."""
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _records_columns(conn: sqlite3.Connection) -> set[str]:
     rows = conn.execute("PRAGMA table_info(records);").fetchall()
     return {str(r["name"]) for r in rows}
@@ -356,10 +369,11 @@ def query_records(
             clauses.append(f"{archetype_expr} = ?")
             params.append(archetype)
         if q and q.strip():
-            like = f"%{q.strip()}%"
+            like = f"%{_escape_like(q.strip())}%"
             clauses.append(
-                "(entity_key LIKE ? OR COALESCE(json_extract(data, '$.title'), '') LIKE ? "
-                "OR COALESCE(json_extract(data, '$.summary'), '') LIKE ?)"
+                "(entity_key LIKE ? ESCAPE '\\' "
+                "OR COALESCE(json_extract(data, '$.title'), '') LIKE ? ESCAPE '\\' "
+                "OR COALESCE(json_extract(data, '$.summary'), '') LIKE ? ESCAPE '\\')"
             )
             params.extend([like, like, like])
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
@@ -689,7 +703,12 @@ def purge_pending_tasks(
     action: str | None = None,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    """Preview or delete pending tasks only (``dry_run`` defaults to True)."""
+    """Preview or delete pending tasks only (``dry_run`` defaults to True).
+
+    In ``dry_run`` mode this uses a pure read-only SQL aggregation and never
+    instantiates the write-oriented :class:`TaskStore`, so previewing on an
+    empty directory cannot create ``tasks.db`` or run WAL/schema setup.
+    """
     db_path = _find_db(Path(data_dir), "tasks.db")
     if db_path is None:
         return {
@@ -700,31 +719,73 @@ def purge_pending_tasks(
             "deleted": 0,
             "message": "任务库不存在，无 pending 任务可清理。",
         }
+    if dry_run:
+        groups: list[dict[str, Any]] = []
+        conn = _connect_readonly(db_path)
+        try:
+            if _has_table(conn, "tasks"):
+                clauses = ["status = 'pending'"]
+                params: list[Any] = []
+                if worker_type:
+                    clauses.append("worker_type = ?")
+                    params.append(worker_type)
+                if action:
+                    clauses.append("action = ?")
+                    params.append(action)
+                if site_id:
+                    clauses.append("site_id = ?")
+                    params.append(site_id)
+                rows = conn.execute(
+                    "SELECT site_id, worker_type, action, status, COUNT(*) AS count "
+                    f"FROM tasks WHERE {' AND '.join(clauses)} "
+                    "GROUP BY site_id, worker_type, action, status "
+                    "ORDER BY count DESC, site_id ASC, worker_type ASC, "
+                    "action ASC, status ASC;",
+                    tuple(params),
+                ).fetchall()
+                groups = [
+                    {
+                        "site_id": str(row["site_id"]),
+                        "worker_type": str(row["worker_type"]),
+                        "action": str(row["action"]),
+                        "status": str(row["status"]),
+                        "count": int(row["count"]),
+                    }
+                    for row in rows
+                ]
+        finally:
+            conn.close()
+        total = sum(group["count"] for group in groups)
+        return {
+            "ok": True,
+            "dry_run": True,
+            "groups": groups,
+            "total": total,
+            "deleted": 0,
+            "message": f"预演完成：匹配 {total} 条 pending 任务（未删除任何数据）。",
+        }
+
     store = TaskStore(db_path)
     try:
-        groups = store.count_purge_groups(
+        purge_groups = store.count_purge_groups(
             status="pending",
             worker_type=worker_type or None,
             action=action or None,
             site_id=site_id or None,
         )
-        total = sum(group.count for group in groups)
-        if dry_run:
-            deleted = 0
-            message = f"预演完成：匹配 {total} 条 pending 任务（未删除任何数据）。"
-        else:
-            deleted = store.delete_tasks(
-                status="pending",
-                worker_type=worker_type or None,
-                action=action or None,
-                site_id=site_id or None,
-            )
-            message = f"已清理 {deleted} 条 pending 任务。"
+        total = sum(group.count for group in purge_groups)
+        deleted = store.delete_tasks(
+            status="pending",
+            worker_type=worker_type or None,
+            action=action or None,
+            site_id=site_id or None,
+        )
+        message = f"已清理 {deleted} 条 pending 任务。"
     finally:
         store.close()
     return {
         "ok": True,
-        "dry_run": dry_run,
+        "dry_run": False,
         "groups": [
             {
                 "site_id": group.site_id,
@@ -733,7 +794,7 @@ def purge_pending_tasks(
                 "status": group.status,
                 "count": group.count,
             }
-            for group in groups
+            for group in purge_groups
         ],
         "total": total,
         "deleted": deleted,
@@ -763,35 +824,41 @@ def overview(data_dir: str | Path, sites_dir: str | Path) -> dict[str, Any]:
                     key = str(status_val)
                     task_counts[key] = task_counts.get(key, 0) + int(cnt)
                     total_tasks += int(cnt)
-                recent_rows = conn.execute(
-                    "SELECT site_id, status, updated_at FROM tasks "
-                    "ORDER BY updated_at DESC LIMIT 20000;"
-                ).fetchall()
-            else:
-                recent_rows = []
+                for row in conn.execute(
+                    "SELECT site_id, COUNT(*) AS tasks, "
+                    "SUM(CASE WHEN status IN ('pending','leased') THEN 1 ELSE 0 END) "
+                    "AS active, "
+                    "SUM(CASE WHEN status IN ('retry_wait','dead_letter') THEN 1 ELSE 0 END) "
+                    "AS failed, "
+                    "SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded, "
+                    "MAX(updated_at) AS last_updated_at "
+                    "FROM tasks GROUP BY site_id;"
+                ).fetchall():
+                    site_health[str(row["site_id"])] = {
+                        "tasks": int(row["tasks"]),
+                        "active": int(row["active"] or 0),
+                        "failed": int(row["failed"] or 0),
+                        "succeeded": int(row["succeeded"] or 0),
+                        "last_status": None,
+                        "last_updated_at": (
+                            str(row["last_updated_at"])
+                            if row["last_updated_at"] is not None
+                            else None
+                        ),
+                    }
+                for row in conn.execute(
+                    "SELECT site_id, status FROM ("
+                    "SELECT site_id, status, ROW_NUMBER() OVER ("
+                    "PARTITION BY site_id "
+                    "ORDER BY updated_at DESC, created_at DESC, task_id DESC"
+                    ") AS rn FROM tasks"
+                    ") WHERE rn = 1;"
+                ).fetchall():
+                    sid = str(row["site_id"])
+                    if sid in site_health:
+                        site_health[sid]["last_status"] = str(row["status"])
         finally:
             conn.close()
-        for r in recent_rows:
-            sid = str(r["site_id"])
-            st = str(r["status"])
-            h = site_health.setdefault(
-                sid,
-                {
-                    "tasks": 0,
-                    "active": 0,
-                    "failed": 0,
-                    "succeeded": 0,
-                    "last_status": st,
-                    "last_updated_at": str(r["updated_at"]),
-                },
-            )
-            h["tasks"] += 1
-            if st in _ACTIVE_TASK_STATUSES:
-                h["active"] += 1
-            if st in _ERROR_TASK_STATUSES:
-                h["failed"] += 1
-            if st == "succeeded":
-                h["succeeded"] += 1
 
     sites = list_sites(sites_dir, include_test_targets=True)
     empty_health = {

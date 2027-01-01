@@ -230,8 +230,9 @@ def test_windows_scripts_present_and_valid() -> None:
     install = (scripts_dir / "install_scheduled_task.ps1").read_bytes()
     assert collect.startswith(b"\xef\xbb\xbf") and install.startswith(b"\xef\xbb\xbf")
     c_text = collect.decode("utf-8-sig")
-    for needle in ("Yggdrasil", ".env", "http://127.0.0.1:7897", "schedule", "watch", "daily.log", "Maintenance", "archive", "gc"):
+    for needle in ("Yggdrasil", ".env", "YGG_HTTP_PROXY", "未配置代理", "schedule", "watch", "daily.log", "Maintenance", "archive", "gc"):
         assert needle in c_text
+    assert "http://127.0.0.1:7897" not in c_text
     i_text = install.decode("utf-8-sig")
     for needle in ("12:00", "-Time", "Uninstall", "Register-ScheduledTask", "run_daily_collect.ps1"):
         assert needle in i_text

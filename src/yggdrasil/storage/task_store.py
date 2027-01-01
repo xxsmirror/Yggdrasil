@@ -28,6 +28,11 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from yggdrasil.contracts.config import (
+    default_base_delay_seconds,
+    default_lease_ttl_seconds,
+    default_max_delay_seconds,
+)
 from yggdrasil.contracts.errors import LeaseOwnershipError
 from yggdrasil.contracts.task import Task
 
@@ -255,7 +260,7 @@ class TaskStore:
         self,
         worker_type: str,
         lease_owner: str,
-        lease_ttl_seconds: int = 60,
+        lease_ttl_seconds: int | None = None,
         now: datetime | None = None,
         site_id: str | None = None,
     ) -> Task | None:
@@ -265,6 +270,8 @@ class TaskStore:
         callers serialize cleanly (no double-claim, no deadlock). When
         ``site_id`` is provided, only tasks for that site are reclaimed/claimed.
         """
+        if lease_ttl_seconds is None:
+            lease_ttl_seconds = default_lease_ttl_seconds()
         ts = _now_or(now)
         now_iso = _iso(ts)
         cur = self._conn.cursor()
@@ -409,8 +416,8 @@ class TaskStore:
         lease_owner: str,
         error_msg: str,
         retryable: bool = True,
-        base_delay: int = 30,
-        max_delay: int = 3600,
+        base_delay: int | None = None,
+        max_delay: int | None = None,
         jitter: float = 0.0,
         now: datetime | None = None,
     ) -> None:
@@ -420,6 +427,10 @@ class TaskStore:
         overwrite a newer lease. Raises :class:`LeaseOwnershipError` on
         mismatch.
         """
+        if base_delay is None:
+            base_delay = default_base_delay_seconds()
+        if max_delay is None:
+            max_delay = default_max_delay_seconds()
         ts = _now_or(now)
         now_iso = _iso(ts)
         truncated = (error_msg or "")[:1000]

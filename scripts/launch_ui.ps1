@@ -5,7 +5,8 @@
 
 .DESCRIPTION
     1. 无需预激活 Conda：自动定位 Conda 环境 `Yggdrasil` 的 python.exe。
-    2. 读取仓库根目录 `.env`；未设置 YGG_HTTP_PROXY 时默认本地代理 http://127.0.0.1:7897。
+    2. 读取仓库根目录 `.env`；代理仅取自当前环境变量或 .env（YGG_HTTP_PROXY /
+       YGG_HTTPS_PROXY），未配置时保持直连（由环境决定），不注入任何硬编码代理。
     3. 切换工作目录到仓库根目录，前台执行 `python -m yggdrasil ui --host 127.0.0.1 --port 8765`
        （默认会自动用浏览器打开本地页面；按 Ctrl+C 或直接关闭窗口停止服务）。
 
@@ -119,9 +120,11 @@ if (Test-Path -LiteralPath $envFile) {
     }
 }
 
-# 缺省代理兜底
-if (-not $env:YGG_HTTP_PROXY) { $env:YGG_HTTP_PROXY = "http://127.0.0.1:7897" }
-if (-not $env:YGG_HTTPS_PROXY) { $env:YGG_HTTPS_PROXY = $env:YGG_HTTP_PROXY }
+# 代理仅取自环境变量或 .env；未配置时保持直连（由环境决定）
+if ($env:YGG_HTTP_PROXY -and -not $env:YGG_HTTPS_PROXY) { $env:YGG_HTTPS_PROXY = $env:YGG_HTTP_PROXY }
+$ProxyDisplay = "未配置代理（直连 / 由环境决定）"
+if ($env:YGG_HTTP_PROXY) { $ProxyDisplay = $env:YGG_HTTP_PROXY }
+elseif ($env:YGG_HTTPS_PROXY) { $ProxyDisplay = $env:YGG_HTTPS_PROXY }
 
 $env:PYTHONIOENCODING = "utf-8"
 $env:PYTHONUTF8 = "1"
@@ -132,6 +135,7 @@ $pyArgs = @("-m", "yggdrasil", "ui", "--host", $BindHost, "--port", "$Port")
 if ($NoBrowser) { $pyArgs += "--no-browser" }
 
 Write-Host "正在启动 Yggdrasil 本地控制台（Python: $PythonExe）..." -ForegroundColor Cyan
+Write-Host ("代理：{0}" -f $ProxyDisplay) -ForegroundColor DarkGray
 Write-Host "命令：python $($pyArgs -join ' ')" -ForegroundColor DarkGray
 & $PythonExe @pyArgs
 $code = $LASTEXITCODE

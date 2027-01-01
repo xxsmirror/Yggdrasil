@@ -92,13 +92,20 @@ def _quote_ident(name: str) -> str:
 
 
 def _connect_readonly(db_path: Path) -> sqlite3.Connection:
-    """Open an existing SQLite DB for pure SELECT queries without leaving files.
+    """Open an existing SQLite DB strictly read-only without creating files.
 
-    ``PRAGMA query_only = ON`` forbids all writes from this connection while
-    letting SQLite cleanly close/checkpoint WAL/SHM on ``close()`` (plain
-    ``mode=ro`` can leave orphaned ``-wal``/``-shm`` files on Windows).
+    Callers MUST verify ``db_path`` exists first. Uses SQLite URI read-only
+    mode plus ``PRAGMA query_only = ON`` so no schema migration or write can
+    ever run. When no active ``-wal`` sidecar exists, ``immutable=1`` is added
+    so SQLite does not create fresh ``-shm``/``-wal`` files merely to read a
+    checkpointed WAL-mode database.
     """
-    conn = sqlite3.connect(str(db_path), isolation_level=None, timeout=5.0)
+    if not db_path.is_file():
+        raise FileNotFoundError(str(db_path))
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
+    if not db_path.with_name(db_path.name + "-wal").is_file():
+        uri += "&immutable=1"
+    conn = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
     conn.execute("PRAGMA busy_timeout = 5000;")
     conn.execute("PRAGMA query_only = ON;")
     return conn
@@ -138,7 +145,7 @@ def _collect_db_stats(root: Path, stats: LayerStats) -> None:
     for db_path in db_files:
         try:
             conn = _connect_readonly(db_path)
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             continue
         try:
             names = _table_names(conn)
@@ -453,6 +460,8 @@ def _gc_single_db(
     Returns ``(deleted_rows, bytes_reclaimed, vacuum_error_or_none)``.
     """
     if dry_run:
+        if not db_path.is_file():
+            return 0, 0, None
         conn = _connect_readonly(db_path)
         try:
             if not _table_exists(conn, table):

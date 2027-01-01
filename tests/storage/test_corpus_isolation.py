@@ -127,7 +127,8 @@ def test_run_corpus_script_is_bom_and_pins_corpus_dir() -> None:
     for needle in (
         ".ygg_corpus",
         "YGG_DATA_DIR",
-        "http://127.0.0.1:7897",
+        "YGG_HTTP_PROXY",
+        "未配置代理",
         "-Site",
         "-Action",
         "-Limit",
@@ -140,3 +141,4 @@ def test_run_corpus_script_is_bom_and_pins_corpus_dir() -> None:
         "yggdrasil",
     ):
         assert needle in text, f"run_corpus.ps1 missing {needle!r}"
+    assert "http://127.0.0.1:7897" not in text
