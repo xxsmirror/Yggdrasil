@@ -229,3 +229,55 @@ def test_ui_layer_may_import_fastapi_and_reuse_core() -> None:
         "from yggdrasil.storage.gc import collect_storage_stats\n"
     )
     assert _scan(src, "ui", rel="src/yggdrasil/ui/app.py") == []
+
+
+# --------------------------------------------------------------------------
+# Slice 12F — M15: from-import submodule bypass + dynamic import guard
+# --------------------------------------------------------------------------
+
+
+def test_sites_from_import_submodule_bypass_is_caught() -> None:
+    v = _scan("from urllib import request\n", "sites", rel="sites/demo/connector.py")
+    assert len(v) == 1 and "urllib.request" in v[0].message
+
+    v = _scan("from http import client\n", "sites", rel="sites/demo/connector.py")
+    assert len(v) == 1 and "http.client" in v[0].message
+
+    v = _scan("from yggdrasil import storage\n", "sites", rel="sites/demo/connector.py")
+    assert len(v) == 1 and "storage" in v[0].message
+
+
+def test_sites_dynamic_imports_are_forbidden() -> None:
+    for src in (
+        'import importlib\nimportlib.import_module("sqlite3")\n',
+        '__import__("httpx")\n',
+        'import importlib\nimportlib.__import__("requests")\n',
+        'from importlib import import_module\nimport_module("playwright")\n',
+    ):
+        v = _scan(src, "sites", rel="sites/demo/connector.py")
+        assert len(v) == 1, (src, v)
+        assert "dynamic import" in v[0].message
+
+
+def test_sites_may_import_markdown_capability() -> None:
+    src = (
+        "from yggdrasil.capabilities.markdown import html_to_markdown, count_words\n"
+        "import yggdrasil.capabilities.markdown as md\n"
+    )
+    assert _scan(src, "sites", rel="sites/demo/_common.py") == []
+    # Every other capability module remains forbidden for site plugins.
+    v = _scan(
+        "from yggdrasil.capabilities.http import HTTPClient\n",
+        "sites",
+        rel="sites/demo/connector.py",
+    )
+    assert len(v) == 1 and "yggdrasil.capabilities.http" in v[0].message
+
+
+def test_runtime_lazy_ui_importlib_remains_allowed() -> None:
+    src = (
+        "import importlib\n"
+        "def ui():\n"
+        '    return importlib.import_module("yggdrasil.ui.app")\n'
+    )
+    assert _scan(src, "runtime", rel="src/yggdrasil/runtime/cli.py") == []

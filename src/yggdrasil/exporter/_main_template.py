@@ -3,7 +3,7 @@
 Kept as a plain triple-quoted string so the builder can inject the site/worker/
 sink tokens via simple replacement (avoids ``str.format`` brace conflicts with
 the generated code). Tokens: ``__SITE_ID__``, ``__WORKER__``, ``__ACTION__``,
-``__SINK__``.
+``__SINK__``, ``__HTTP_ENABLED__``.
 """
 
 from __future__ import annotations
@@ -33,14 +33,15 @@ SITE_ID = "__SITE_ID__"
 ENTRY_WORKER = "__WORKER__"
 ENTRY_ACTION = "__ACTION__"
 DEFAULT_SINK = "__SINK__"
+HTTP_ENABLED = __HTTP_ENABLED__
 SINK_EXT = {"csv": "csv", "excel": "xlsx", "markdown": "md", "jsonl": "jsonl"}
 
 
 def _build_transport(mock_file: str | None):
-    import httpx
-
     if not mock_file:
         return None
+    import httpx
+
     with open(mock_file, encoding="utf-8") as fh:
         table = json.load(fh)
 
@@ -89,7 +90,6 @@ def main() -> None:
         print(f"[dry-run] site={SITE_ID} worker={ENTRY_WORKER} sink={args.sink} url={args.url}")
         return
 
-    from yggdrasil.capabilities.http import HTTPClient
     from yggdrasil.contracts.task import Task
     from yggdrasil.runtime.plugin_loader import load_manifest
     __WORKER_IMPORT__
@@ -107,12 +107,16 @@ def main() -> None:
     event_store = EventStore(data_dir / "events.db")
     artifact_store = ArtifactStore(data_dir / "artifacts")
 
-    transport = _build_transport(args.mock_file)
-    client = HTTPClient(
-        requests_per_minute=manifest.rate_limit.requests_per_minute,
-        max_concurrency=manifest.rate_limit.max_concurrency,
-        transport=transport,
-    )
+    transport = _build_transport(args.mock_file) if HTTP_ENABLED else None
+    client = None
+    if HTTP_ENABLED:
+        from yggdrasil.capabilities.http import HTTPClient
+
+        client = HTTPClient(
+            requests_per_minute=manifest.rate_limit.requests_per_minute,
+            max_concurrency=manifest.rate_limit.max_concurrency,
+            transport=transport,
+        )
     try:
         now = datetime.now(UTC)
         task_store.enqueue(
@@ -149,7 +153,8 @@ def main() -> None:
         _sink_class(args.sink)(out_path).write(records)
         print(f"wrote {len(records)} record(s) -> {out_path}")
     finally:
-        client.close()
+        if client is not None:
+            client.close()
         task_store.close()
         record_store.close()
         event_store.close()

@@ -30,7 +30,23 @@ SITES_FORBIDDEN: frozenset[str] = frozenset(
         "sqlite3",
         "subprocess",
         "urllib.request",
+        "http.client",
     }
+)
+
+# Pure in-memory capability modules that site plugins may import explicitly
+# (e.g. shared Markdown rendering for long-form corpora). Everything else
+# under ``yggdrasil.capabilities`` remains forbidden for ``sites``.
+SITES_ALLOWED_YGG_MODULES: frozenset[str] = frozenset(
+    {"yggdrasil.capabilities.markdown"}
+)
+
+# Layers whose isolation must never be bypassed with dynamic imports
+# (``importlib.import_module`` / ``__import__``). ``runtime`` keeps its
+# documented lazy ``importlib`` CLI loading, and ``site_tests`` may use
+# ``importlib.util`` helpers in offline tests.
+DYNAMIC_IMPORT_FORBIDDEN_LAYERS: frozenset[str] = frozenset(
+    {"contracts", "capabilities", "storage", "exporter", "sites"}
 )
 
 # Internal yggdrasil subpackages each layer MUST NOT import.
@@ -130,19 +146,54 @@ def _worker_for_rel(rel: str) -> str | None:
     return m.group(1) if m else None
 
 
-def _imported_modules(tree: ast.AST) -> list[tuple[str, int]]:
-    """Yield (module_name, lineno) for absolute imports in an AST."""
-    out: list[tuple[str, int]] = []
+def _prefixes(target: str) -> list[str]:
+    """Return every dotted prefix of ``target`` (``a.b.c`` -> a, a.b, a.b.c)."""
+    parts = target.split(".")
+    return [".".join(parts[: index + 1]) for index in range(len(parts))]
+
+
+def _iter_import_targets(tree: ast.AST) -> list[tuple[str, str, int]]:
+    """Return ``(base_module, full_target, lineno)`` for absolute imports.
+
+    ``from urllib import request`` yields both ``urllib`` and the combined
+    ``urllib.request`` so submodule-based bypasses cannot evade the audit.
+    """
+    out: list[tuple[str, str, int]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                out.append((alias.name, node.lineno))
+                out.append((alias.name, alias.name, node.lineno))
         elif isinstance(node, ast.ImportFrom):
             # Relative imports are intra-package; not a cross-boundary risk.
             if node.level and node.level > 0:
                 continue
-            if node.module:
-                out.append((node.module, node.lineno))
+            base = node.module
+            if not base:
+                continue
+            for alias in node.names:
+                full = base if alias.name == "*" else f"{base}.{alias.name}"
+                out.append((base, full, node.lineno))
+    return out
+
+
+def _dynamic_import_calls(tree: ast.AST) -> list[tuple[str, int]]:
+    """Detect ``importlib.import_module`` / ``__import__`` style calls."""
+    out: list[tuple[str, int]] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func = node.func
+        if isinstance(func, ast.Name) and func.id in {"__import__", "import_module"}:
+            out.append((func.id, node.lineno))
+        elif isinstance(func, ast.Attribute) and func.attr in {
+            "import_module",
+            "__import__",
+        }:
+            if isinstance(func.value, ast.Name) and func.value.id in {
+                "importlib",
+                "builtins",
+            }:
+                out.append((f"{func.value.id}.{func.attr}", node.lineno))
     return out
 
 
@@ -163,8 +214,20 @@ def scan_source(source: str, layer: str, rel: str = "<string>") -> list[Violatio
         and n.end_lineno is not None
     ]
 
-    for mod, lineno in _imported_modules(tree):
-        root = mod.split(".")[0]
+    for base, full, lineno in _iter_import_targets(tree):
+        # Explicit whitelist: pure in-memory capability modules are allowed
+        # for site plugins (shared markdown rendering).
+        if layer == "sites" and any(
+            full == allowed or full.startswith(f"{allowed}.")
+            for allowed in SITES_ALLOWED_YGG_MODULES
+        ):
+            continue
+        candidates: list[str] = []
+        for target in (base, full):
+            for prefix in _prefixes(target):
+                if prefix not in candidates:
+                    candidates.append(prefix)
+        root = full.split(".")[0]
         in_function = any(start <= lineno <= end for start, end in func_spans)
 
         # --- Optional local web console isolation ---
@@ -174,7 +237,7 @@ def scan_source(source: str, layer: str, rel: str = "<string>") -> list[Violatio
                     Violation(
                         rel,
                         lineno,
-                        f"{layer} must not import {mod} (only yggdrasil.ui may use it)",
+                        f"{layer} must not import {full} (only yggdrasil.ui may use it)",
                     )
                 )
             elif root == "uvicorn" and (layer != "runtime" or not in_function):
@@ -182,33 +245,41 @@ def scan_source(source: str, layer: str, rel: str = "<string>") -> list[Violatio
                     Violation(
                         rel,
                         lineno,
-                        f"{layer} must not import {mod} outside lazy CLI function scope",
+                        f"{layer} must not import {full} outside lazy CLI function scope",
                     )
                 )
 
         # --- Internal yggdrasil imports ---
         if root == "yggdrasil":
             forbidden = FORBIDDEN_YGG.get(layer, frozenset())
-            if any(mod == pkg or mod.startswith(f"{pkg}.") for pkg in forbidden):
+            if any(
+                candidate == pkg or candidate.startswith(f"{pkg}.")
+                for pkg in forbidden
+                for candidate in candidates
+            ):
                 violations.append(
-                    Violation(rel, lineno, f"{layer} must not import {mod}")
+                    Violation(rel, lineno, f"{layer} must not import {full}")
                 )
             # runtime MUST NEVER statically import sites.
-            if layer == "runtime" and mod.startswith("yggdrasil.sites"):
+            if layer == "runtime" and full.startswith("yggdrasil.sites"):
                 violations.append(
                     Violation(rel, lineno, "runtime must not statically import sites")
                 )
             # Worker isolation: watch/graph/media must not import each other.
-            if layer == "runtime" and worker and mod.startswith("yggdrasil.runtime.workers."):
-                other = mod.split(".")[-1]
-                if other in WORKERS and other != worker:
-                    violations.append(
-                        Violation(
-                            rel,
-                            lineno,
-                            f"worker {worker} must not import worker {other}",
+            if layer == "runtime" and worker:
+                for target in (base, full):
+                    if not target.startswith("yggdrasil.runtime.workers."):
+                        continue
+                    other = target[len("yggdrasil.runtime.workers."):].split(".")[0]
+                    if other in WORKERS and other != worker:
+                        violations.append(
+                            Violation(
+                                rel,
+                                lineno,
+                                f"worker {worker} must not import worker {other}",
+                            )
                         )
-                    )
+                        break
             continue
 
         # --- Top-level sites package import (runtime only) ---
@@ -220,17 +291,31 @@ def scan_source(source: str, layer: str, rel: str = "<string>") -> list[Violatio
 
         # --- Standard library ---
         if root in STDLIB:
-            if layer == "sites" and mod in SITES_FORBIDDEN:
-                violations.append(
-                    Violation(rel, lineno, f"sites must not import {mod}")
+            if layer == "sites":
+                matched = next(
+                    (c for c in candidates if c in SITES_FORBIDDEN),
+                    None,
                 )
+                if matched is not None:
+                    violations.append(
+                        Violation(rel, lineno, f"sites must not import {matched}")
+                    )
             continue
 
         # --- Third-party ---
-        if layer == "sites" and (mod in SITES_FORBIDDEN or root in SITES_FORBIDDEN):
-            violations.append(
-                Violation(rel, lineno, f"sites must not import {mod}")
+        if layer == "sites":
+            matched = next(
+                (
+                    c
+                    for c in candidates
+                    if c in SITES_FORBIDDEN or c.split(".")[0] in SITES_FORBIDDEN
+                ),
+                None,
             )
+            if matched is not None:
+                violations.append(
+                    Violation(rel, lineno, f"sites must not import {matched}")
+                )
         # capabilities.http MUST NOT import playwright (heavy optional dep).
         if (
             layer == "capabilities"
@@ -239,6 +324,17 @@ def scan_source(source: str, layer: str, rel: str = "<string>") -> list[Violatio
         ):
             violations.append(
                 Violation(rel, lineno, "capabilities.http must not import playwright")
+            )
+
+    # --- Dynamic imports would bypass the static boundary audit ---
+    if layer in DYNAMIC_IMPORT_FORBIDDEN_LAYERS:
+        for call_name, lineno in _dynamic_import_calls(tree):
+            violations.append(
+                Violation(
+                    rel,
+                    lineno,
+                    f"{layer} must not use dynamic import ({call_name})",
+                )
             )
 
     return violations

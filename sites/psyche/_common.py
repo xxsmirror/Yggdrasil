@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import importlib
 import json
 import re
 import uuid
@@ -14,6 +13,7 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from yggdrasil.capabilities.markdown import count_words, html_to_markdown
 from yggdrasil.contracts.record import Record
 
 SITE_ID = "psyche"
@@ -69,14 +69,6 @@ _VOID_TAGS = frozenset(
     }
 )
 
-_MARKDOWN_MODULE_NAME = "yggdrasil.capabilities.markdown"
-
-
-def _markdown_module() -> Any:
-    """Load the shared pure-stdlib Markdown capability lazily."""
-    return importlib.import_module(_MARKDOWN_MODULE_NAME)
-
-
 def render_markdown(
     html: str,
     *,
@@ -85,8 +77,7 @@ def render_markdown(
     exclude_selector: str | None = None,
 ) -> str:
     """Convert article HTML to Markdown using the shared capability."""
-    module = _markdown_module()
-    return module.html_to_markdown(
+    return html_to_markdown(
         html,
         base_url=base_url,
         content_selector=content_selector,
@@ -96,7 +87,7 @@ def render_markdown(
 
 def word_count(markdown: str) -> int:
     """Count words in Markdown using the shared capability."""
-    return int(_markdown_module().count_words(markdown))
+    return int(count_words(markdown))
 
 
 def parse_limit(value: Any) -> int:

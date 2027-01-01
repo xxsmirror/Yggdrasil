@@ -19,8 +19,13 @@ copies the exporter itself.
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import time
+import uuid
 from pathlib import Path
 
+from yggdrasil.contracts.errors import SitePluginError
 from yggdrasil.exporter._main_template import _MAIN_TEMPLATE
 from yggdrasil.exporter.planner import _SITES, _SRC, ExportPlan
 
@@ -40,6 +45,7 @@ def _render_main(plan: ExportPlan) -> str:
         .replace("__WORKER_IMPORT__", worker_import)
         .replace("__ACTION__", plan.entry_action)
         .replace("__SINK__", plan.sink)
+        .replace("__HTTP_ENABLED__", "True" if "http" in plan.capabilities else "False")
     )
 
 
@@ -50,6 +56,7 @@ def _render_pyproject(plan: ExportPlan) -> str:
         "pyyaml": ">=6.0,<7",
         "httpx": ">=0.27,<1",
         "openpyxl": ">=3.1,<4",
+        "beautifulsoup4": ">=4.12,<5",
     }
     parts = []
     for d in plan.third_party_deps:
@@ -201,26 +208,8 @@ def _copy_files(plan: ExportPlan, out_dir: Path, sites_dir: Path) -> None:
         dest.write_bytes(src.read_bytes())
 
 
-def build_export(
-    plan: ExportPlan,
-    out_dir: str | Path,
-    *,
-    overwrite: bool = False,
-    sites_dir: str | Path | None = None,
-) -> Path:
-    """Materialise the standalone project for ``plan`` into ``out_dir``.
-
-    Returns the output directory path. Raises ``FileExistsError`` when the
-    directory already exists and ``overwrite`` is ``False``.
-    """
-    out_dir = Path(out_dir)
-    sites_dir = Path(sites_dir) if sites_dir is not None else REPO_ROOT / _SITES
-    if out_dir.exists() and not overwrite:
-        raise FileExistsError(
-            f"output directory already exists (use --overwrite): {out_dir}"
-        )
-    out_dir.mkdir(parents=True, exist_ok=True)
-
+def _write_export_tree(plan: ExportPlan, out_dir: Path, sites_dir: Path) -> None:
+    """Write the complete standalone project into a fresh directory."""
     _copy_files(plan, out_dir, sites_dir)
 
     # Overwrite the eager __init__.py files so they only reference the trimmed set.
@@ -253,5 +242,88 @@ def build_export(
         json.dumps(manifest_doc, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
+
+
+def _assert_removable(target: Path, *, protected_roots: list[Path]) -> None:
+    """Reject overwriting protected paths (repo root, sites/src, ancestors)."""
+    resolved = target.resolve()
+    if resolved == Path(resolved.anchor) or resolved == Path.home().resolve():
+        raise SitePluginError(f"refusing to overwrite protected path: {resolved}")
+    for root in protected_roots:
+        root_resolved = root.resolve()
+        if resolved == root_resolved or resolved in root_resolved.parents:
+            raise SitePluginError(
+                f"refusing to overwrite protected directory: {resolved}"
+            )
+
+
+def _replace_path(src: Path, dst: Path, *, attempts: int = 5) -> None:
+    """Rename ``src`` -> ``dst`` with a small retry for transient Windows locks."""
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+
+
+def build_export(
+    plan: ExportPlan,
+    out_dir: str | Path,
+    *,
+    overwrite: bool = False,
+    sites_dir: str | Path | None = None,
+) -> Path:
+    """Materialise the standalone project for ``plan`` into ``out_dir``.
+
+    The package is always built in a sibling temporary directory first. When
+    overwriting an existing output directory it is renamed aside only after the
+    new tree is complete, then the new tree replaces it and the old directory
+    is deleted — so stale files from earlier exports can never linger.
+    Returns the output directory path. Raises ``FileExistsError`` when the
+    directory already exists and ``overwrite`` is ``False``.
+    """
+    out_dir = Path(out_dir)
+    sites_dir = Path(sites_dir) if sites_dir is not None else REPO_ROOT / _SITES
+    if out_dir.exists() and not overwrite:
+        raise FileExistsError(
+            f"output directory already exists (use --overwrite): {out_dir}"
+        )
+    if out_dir.exists() and not out_dir.is_dir():
+        raise FileExistsError(
+            f"output path exists and is not a directory: {out_dir}"
+        )
+
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = out_dir.parent / f".{out_dir.name}.tmp-{uuid.uuid4().hex[:8]}"
+    backup_dir: Path | None = None
+    try:
+        tmp_dir.mkdir(parents=False, exist_ok=False)
+        _write_export_tree(plan, tmp_dir, sites_dir)
+        if out_dir.exists():
+            _assert_removable(
+                out_dir,
+                protected_roots=[
+                    REPO_ROOT,
+                    REPO_ROOT / _SITES,
+                    REPO_ROOT / "src",
+                    REPO_ROOT / "docs",
+                    REPO_ROOT / "tests",
+                    sites_dir,
+                ],
+            )
+            backup_dir = out_dir.parent / f".{out_dir.name}.old-{uuid.uuid4().hex[:8]}"
+            _replace_path(out_dir, backup_dir)
+        _replace_path(tmp_dir, out_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists() and not out_dir.exists():
+            _replace_path(backup_dir, out_dir)
+        raise
+    else:
+        if backup_dir is not None:
+            shutil.rmtree(backup_dir, ignore_errors=True)
     return out_dir
 

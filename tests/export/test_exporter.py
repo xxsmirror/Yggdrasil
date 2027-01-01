@@ -429,3 +429,325 @@ def test_blackbox_media_worker_package_imports_cleanly(tmp_path: Path) -> None:
     assert "MediaWorker" in proc.stdout
     assert "ResumableDownloader" in proc.stdout
 
+
+# --------------------------------------------------------------------------
+# Slice 12F — H2 (AST dependency closure + entry decoupling) & M9 (hygiene)
+# --------------------------------------------------------------------------
+
+
+def _run_export_script(out: Path, body: str) -> subprocess.CompletedProcess:
+    """Run ``body`` inside a clean subprocess importing the exported src/."""
+    exported_src = str((out / "src").resolve())
+    script = (
+        "import sys\n"
+        f"sys.path.insert(0, r'{exported_src}')\n"
+        f"sys.path.insert(0, r'{str(out.resolve())}')\n"
+        "for f in list(sys.meta_path):\n"
+        "    if 'editable' in type(f).__name__.lower():\n"
+        "        sys.meta_path.remove(f)\n"
+        + body
+    )
+    return subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=str(out),
+        env=_clean_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def test_export_rank_site_closure_and_subprocess_smoke(tmp_path: Path) -> None:
+    """Standard rank site (watch): transitive deps ship and import cleanly."""
+    out = tmp_path / "rank_smoke"
+    plan = plan_export(SITES, "hackernews_ranks", sink="jsonl")
+    build_export(plan, out, overwrite=True)
+
+    rels = _rel_files(out)
+    _assert_present(
+        out,
+        "capabilities/http.py",
+        "capabilities/retry.py",
+        "capabilities/proxy.py",
+        "runtime/workers/watch/watch.py",
+    )
+    _assert_absent(
+        out,
+        "capabilities/browser.py",
+        "capabilities/markdown.py",
+        "workers/graph",
+        "workers/media",
+        "storage/archiver.py",
+        "storage/rollup.py",
+        "runtime/cli.py",
+        "/ui/",
+    )
+    assert not any("pyarrow" in r or "fastapi" in r for r in rels)
+
+    pyproject = (out / "pyproject.toml").read_text(encoding="utf-8")
+    assert "pydantic" in pyproject and "pyyaml" in pyproject and "httpx" in pyproject
+    assert "openpyxl" not in pyproject
+    assert "pyarrow" not in pyproject and "fastapi" not in pyproject
+
+    proc = _run_export_script(
+        out,
+        "import main\n"
+        "assert main.SITE_ID == 'hackernews_ranks'\n"
+        "assert main.HTTP_ENABLED is True\n"
+        "from yggdrasil.runtime.workers.watch import WatchWorker\n"
+        "from yggdrasil.capabilities.retry import RetryPolicy\n"
+        "from yggdrasil.runtime.plugin_loader import load_plugin\n"
+        "plugin = load_plugin(main.BASE / 'sites', 'hackernews_ranks')\n"
+        "assert plugin['connector'] is not None\n"
+        "print('SMOKE_OK', WatchWorker.__name__, RetryPolicy.__name__)\n",
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "SMOKE_OK" in proc.stdout
+
+    dry = subprocess.run(
+        [sys.executable, str(out / "main.py"), "--dry-run",
+         "--url", "https://example.test/start"],
+        cwd=str(out), env=_clean_env(), capture_output=True, text=True, check=False,
+    )
+    assert dry.returncode == 0, dry.stderr + dry.stdout
+    assert "dry-run" in dry.stdout
+
+
+def test_export_dynamic_browser_site_closure_and_smoke(tmp_path: Path) -> None:
+    """Browser-only site (no http declaration): main.py must not require
+    HTTPClient and proxy.py / retry.py must be shipped via closure."""
+    out = tmp_path / "browser_smoke"
+    plan = plan_export(SITES, "target_dynamic_browser", sink="jsonl")
+    assert "browser" in plan.capabilities
+    assert "http" not in plan.capabilities
+    build_export(plan, out, overwrite=True)
+
+    _assert_present(
+        out,
+        "capabilities/browser.py",
+        "capabilities/proxy.py",
+        "capabilities/retry.py",
+        "capabilities/rate_limit.py",
+        "runtime/workers/graph/graph.py",
+    )
+    main_text = (out / "main.py").read_text(encoding="utf-8")
+    assert "HTTP_ENABLED = False" in main_text
+    assert (
+        "if HTTP_ENABLED:\n"
+        "        from yggdrasil.capabilities.http import HTTPClient"
+    ) in main_text
+    pyproject = (out / "pyproject.toml").read_text(encoding="utf-8")
+    assert "pyarrow" not in pyproject and "fastapi" not in pyproject
+    # http.py ships via the real closure (plugin_loader imports it lazily), but
+    # httpx is not a declared dependency for a browser-only site.
+    assert "httpx" not in pyproject
+
+    proc = _run_export_script(
+        out,
+        "import main\n"
+        "assert main.SITE_ID == 'target_dynamic_browser'\n"
+        "assert main.HTTP_ENABLED is False\n"
+        "from yggdrasil.capabilities.browser import BrowserCapability\n"
+        "from yggdrasil.capabilities.proxy import sanitize_headers\n"
+        "from yggdrasil.capabilities.retry import CircuitBreaker\n"
+        "from yggdrasil.runtime.plugin_loader import build_capability_context, load_manifest\n"
+        "manifest = load_manifest(main.BASE / 'sites', 'target_dynamic_browser')\n"
+        "ctx = build_capability_context(manifest)\n"
+        "assert isinstance(ctx.browser, BrowserCapability)\n"
+        "assert callable(sanitize_headers) and CircuitBreaker is not None\n"
+        "print('BROWSER_SMOKE_OK')\n",
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "BROWSER_SMOKE_OK" in proc.stdout
+
+
+def test_export_corpus_site_includes_markdown_and_smoke(tmp_path: Path) -> None:
+    """Long-form corpus site: markdown.py enters via site AST closure and runs."""
+    out = tmp_path / "corpus_smoke"
+    plan = plan_export(SITES, "learning_scientists", sink="jsonl")
+    assert "src/yggdrasil/capabilities/markdown.py" in plan.files
+    build_export(plan, out, overwrite=True)
+
+    _assert_present(out, "capabilities/markdown.py", "runtime/workers/graph/graph.py")
+    _assert_absent(out, "workers/watch", "workers/media", "capabilities/browser.py")
+    pyproject = (out / "pyproject.toml").read_text(encoding="utf-8")
+    assert "pydantic" in pyproject and "pyyaml" in pyproject and "httpx" in pyproject
+    assert "pyarrow" not in pyproject and "fastapi" not in pyproject
+
+    proc = _run_export_script(
+        out,
+        "import main\n"
+        "assert main.SITE_ID == 'learning_scientists'\n"
+        "from yggdrasil.capabilities.markdown import count_words, html_to_markdown\n"
+        "md = html_to_markdown(\n"
+        "    '<html><body><article><p>Hello world</p></article></body></html>',\n"
+        "    base_url='https://example.test/',\n"
+        "    content_selector='article',\n"
+        ")\n"
+        "assert 'Hello world' in md\n"
+        "assert count_words(md) == 2\n"
+        "from yggdrasil.runtime.plugin_loader import load_plugin\n"
+        "plugin = load_plugin(main.BASE / 'sites', 'learning_scientists')\n"
+        "assert plugin['connector'] is not None\n"
+        "print('CORPUS_SMOKE_OK')\n",
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout
+    assert "CORPUS_SMOKE_OK" in proc.stdout
+
+
+def _write_minimal_site(
+    sites_root: Path,
+    site_id: str,
+    *,
+    connector_source: str | None = None,
+) -> Path:
+    base = sites_root / site_id
+    base.mkdir(parents=True, exist_ok=True)
+    (base / "manifest.yaml").write_text(
+        f"site_id: {site_id}\nname: Minimal\nversion: '1.0'\nmode: full\n"
+        "workers: [watch]\ncapabilities: []\nexternal_bins: []\n"
+        "rate_limit: {requests_per_minute: 10, max_concurrency: 1}\n"
+        "default_sinks: [json]\n"
+        "export: {entry_worker: watch, entry_action: poll, default_sink: json, extra_assets: []}\n",
+        encoding="utf-8",
+    )
+    (base / "connector.py").write_text(
+        connector_source
+        or (
+            "from yggdrasil.contracts.plugin import PluginResult\n"
+            "def run(task, ctx):\n"
+            "    return PluginResult()\n"
+        ),
+        encoding="utf-8",
+    )
+    return base
+
+
+def test_export_planner_rejects_forbidden_dependency_closure(tmp_path: Path) -> None:
+    """A closure pulling heavy/out-of-bounds modules must fail loudly."""
+    from yggdrasil.contracts.errors import SitePluginError
+
+    sites = tmp_path / "sites"
+    _write_minimal_site(
+        sites,
+        "heavy_site",
+        connector_source=(
+            "import pyarrow\n"
+            "from yggdrasil.contracts.plugin import PluginResult\n"
+            "def run(task, ctx):\n"
+            "    return PluginResult()\n"
+        ),
+    )
+    with pytest.raises(SitePluginError, match="forbidden heavy dependency"):
+        plan_export(sites, "heavy_site", sink="jsonl")
+
+    _write_minimal_site(
+        sites,
+        "ui_site",
+        connector_source=(
+            "from yggdrasil import ui\n"
+            "from yggdrasil.contracts.plugin import PluginResult\n"
+            "def run(task, ctx):\n"
+            "    return PluginResult()\n"
+        ),
+    )
+    with pytest.raises(SitePluginError, match="forbidden"):
+        plan_export(sites, "ui_site", sink="jsonl")
+
+
+def test_export_blacklist_covers_sensitive_and_cache_files(tmp_path: Path) -> None:
+    """M9: sensitive state, archives, logs and caches are never shipped."""
+    sites = tmp_path / "sites"
+    site_dir = _write_minimal_site(sites, "dirty_site")
+    dirty = {
+        "cookies.txt": "session=secret\n",
+        "storage_state.json": '{"cookies": []}\n',
+        "foo.jar": "binary",
+        "debug.log": "log line\n",
+        ".env": "SECRET=1\n",
+        ".env.local": "SECRET=2\n",
+        ".env.example": "SECRET=\n",
+        "foo.pyc": "bytecode",
+        "foo.pyo": "bytecode",
+        "data.sqlite-wal": "wal",
+        "data.db-shm": "shm",
+        "archive.sqlite3": "sqlite",
+        "cache.db": "sqlite",
+        ".pytest_cache/v/cache/nodeids": "[]",
+        "__pycache__/connector.cpython-311.pyc": "bytecode",
+    }
+    for rel, text in dirty.items():
+        path = site_dir / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    plan = plan_export(sites, "dirty_site", sink="jsonl")
+    out = tmp_path / "clean_out"
+    build_export(plan, out, overwrite=True, sites_dir=sites)
+
+    rels = _rel_files(out)
+    for marker in (
+        "cookies.txt",
+        "storage_state.json",
+        "foo.jar",
+        "debug.log",
+        "foo.pyc",
+        "foo.pyo",
+        "data.sqlite-wal",
+        "data.db-shm",
+        "archive.sqlite3",
+        "cache.db",
+        ".pytest_cache",
+        "__pycache__",
+        ".env.local",
+    ):
+        assert not any(marker in r for r in rels), f"{marker!r} leaked: {rels}"
+    assert not any(Path(r).name == ".env" for r in rels)
+    # Safe template files are preserved (site copy + builder root template).
+    assert any(r.endswith("sites/dirty_site/.env.example") for r in rels)
+    assert (out / ".env.example").is_file()
+
+    manifest = json.loads((out / "export_manifest.json").read_text(encoding="utf-8"))
+    excluded = " ".join(manifest["excluded_files"])
+    for marker in ("cookies.txt", "storage_state.json", "foo.jar", "debug.log", ".pytest_cache"):
+        assert marker in excluded, (marker, manifest["excluded_files"])
+
+
+def test_export_overwrite_removes_stale_files(tmp_path: Path) -> None:
+    """M9: overwriting an export cleans stale files from earlier runs."""
+    out = tmp_path / "overwrite_out"
+    plan = plan_export(SITES, "target_static_html", sink="csv")
+    build_export(plan, out, overwrite=True)
+
+    stale = [
+        out / "cookies.txt",
+        out / "stale_module.py",
+        out / "sites" / "target_static_html" / "cookies.txt",
+        out / "old_dir" / "leftover.txt",
+    ]
+    for path in stale:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("stale", encoding="utf-8")
+
+    with pytest.raises(FileExistsError):
+        build_export(plan, out, overwrite=False)
+    assert all(path.exists() for path in stale)
+
+    build_export(plan, out, overwrite=True)
+    assert all(not path.exists() for path in stale)
+    assert (out / "main.py").is_file()
+    assert not any(".tmp-" in p.name for p in out.parent.iterdir())
+
+
+def test_export_refuses_to_overwrite_protected_parent_directory(tmp_path: Path) -> None:
+    """M9: overwrite must never delete non-target paths (e.g. parent of sites/)."""
+    from yggdrasil.contracts.errors import SitePluginError
+
+    sites = tmp_path / "sites"
+    _write_minimal_site(sites, "safe_site")
+    plan = plan_export(sites, "safe_site", sink="jsonl")
+    with pytest.raises(SitePluginError, match="refusing to overwrite protected"):
+        build_export(plan, tmp_path, overwrite=True, sites_dir=sites)
+    assert (sites / "safe_site" / "manifest.yaml").is_file()
+
+
